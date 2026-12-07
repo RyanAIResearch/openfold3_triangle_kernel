@@ -1001,6 +1001,11 @@ constexpr int kSrQueryTile = 32;
 constexpr int kSrTreeStride = kSrKeyBlock + 4;
 constexpr int kSrBiasStride = kSrKeyBlock + 8;
 constexpr int kSrDsStride = kSrKeyBlock + 8;
+// FP32 row statistics staged for one 32-query step: the logsumexp and delta
+// of each query, for each of the four slots ([slot][statistic][query]).
+// Stage D copies exactly one value per thread.
+constexpr int kSrRowStatsPerBuffer = kOuterLeaf * 2 * kSrQueryTile;
+static_assert(kSrRowStatsPerBuffer == kThreadsWg, "one row-statistic copy per thread and step");
 
 // Q/K/V element strides; see QkvStrides in the forward source. dQ/dK/dV,
 // the dQ partials, and the dK/dV continuation state reuse the same index
@@ -1016,6 +1021,13 @@ struct QkvStrides {
 
 __device__ __forceinline__ void sr_cp_async_16(__nv_bfloat16* dst, const __nv_bfloat16* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(shared_u32(dst)), "l"(src));
+}
+
+// Copy one FP32 value (4 bytes, bits unchanged). cp.async.cg only copies
+// 16 bytes, so this uses the L1-allocating .ca form. FP32 row statistics
+// are always 4-byte aligned.
+__device__ __forceinline__ void sr_cp_async_4(float* dst, const float* src) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(shared_u32(dst)), "l"(src));
 }
 
 __device__ __forceinline__ void sr_cp_async_commit() {
@@ -1037,8 +1049,12 @@ __device__ __forceinline__ void sr_cp_async_wait_all() {
 // A TMA load writes whole 128-byte shared lines regardless of how many
 // global lines a tile row spans, which removes the per-line LDGSTS
 // wavefronts of the sequence-major Q/dO rows.
-// One thread issues the loads; a shared mbarrier counts the arriving bytes,
-// and every thread waits on it before reading the tiles.
+// Each staging buffer has one shared mbarrier that expects one arrival per
+// phase. Thread 0 makes that arrival and announces the step's total bytes;
+// every TMA load counts its bytes down on the same barrier when they land.
+// The phase completes only when the arrival and all bytes are in, and every
+// thread waits on it before reading the tiles. Stage D of the SR leaf kernel
+// describes which lanes issue the loads.
 __device__ __forceinline__ void sr_mbarrier_init(uint64_t* barrier) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(shared_u32(barrier)));
 }
@@ -1088,19 +1104,91 @@ __device__ __forceinline__ void sr_tma_load_tile(
       "r"(shared_u32(barrier)));
 }
 
-// Load the query-row contraction operand for dK = dS^T Q and dV = P^T dO.
+// Load the query-row contraction operand for dK = dS^T Q and dV = P^T dO,
+// for two adjacent 8-channel tiles at once. Lanes 0-15 address the 16 query
+// rows at channel dim_start, and lanes 16-31 the same rows at channel
+// dim_start + 8. frag[0..1] is the B fragment of the channel tile at
+// dim_start and frag[2..3] that of the tile at dim_start + 8, the same
+// registers that two ldmatrix.x2 loads of those tiles return.
 template <int HeadDim>
-__device__ __forceinline__ void ldmatrix_b_rowtrans_sw_sr(
+__device__ __forceinline__ void ldmatrix_b_rowtrans_sw_sr_x4(
     const __nv_bfloat16* tile,
     int row_start,
     int dim_start,
     int lane_id,
-    uint32_t (&frag)[2]) {
+    uint32_t (&frag)[4]) {
   const int row = row_start + (lane_id & 15);
-  const uint32_t addr = shared_u32(tile + row * HeadDim + wg_swz_col<HeadDim>(row, dim_start));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(frag[0]), "=r"(frag[1])
+  const int column = dim_start + ((lane_id >> 4) << 3);
+  const uint32_t addr = shared_u32(tile + row * HeadDim + wg_swz_col<HeadDim>(row, column));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
                : "r"(addr));
+}
+
+// ldmatrix_b_keytrans_sw for two adjacent 8-channel tiles at once (dQ = dS K),
+// with the same lane-to-address split as ldmatrix_b_rowtrans_sw_sr_x4.
+template <int HeadDim>
+__device__ __forceinline__ void ldmatrix_b_keytrans_sw_x4(
+    const __nv_bfloat16* tile,
+    int key_start,
+    int dim_start,
+    int lane_id,
+    uint32_t (&frag)[4]) {
+  const int key = key_start + (lane_id & 15);
+  const int column = dim_start + ((lane_id >> 4) << 3);
+  const uint32_t addr = shared_u32(tile + key * HeadDim + wg_swz_col<HeadDim>(key, column));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
+               : "r"(addr));
+}
+
+// Store four 8x8 BF16 matrices transposed. Register i of lane l holds row
+// l / 4, columns 2 * (l % 4) and 2 * (l % 4) + 1 of matrix i (the m16n8
+// accumulator layout). Lanes 8i..8i+7 give the shared addresses of the eight
+// stored rows of matrix i, and stored row j receives column j.
+__device__ __forceinline__ void stmatrix_x4_trans(
+    uint32_t addr,
+    uint32_t matrix0,
+    uint32_t matrix1,
+    uint32_t matrix2,
+    uint32_t matrix3) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+               ::"r"(addr), "r"(matrix0), "r"(matrix1), "r"(matrix2), "r"(matrix3)
+               : "memory");
+}
+
+// Load four 8x8 BF16 matrices transposed. Lanes 8i..8i+7 give the shared
+// addresses of the eight stored rows of matrix i. Register i of lane l then
+// holds stored rows 2 * (l % 4) (low half) and 2 * (l % 4) + 1 (high half)
+// of column l / 4 of matrix i.
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t addr, uint32_t (&frag)[4]) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
+               : "r"(addr));
+}
+
+// Head-dimension-specific choices in stage F of turbopairformer_sr_leaf_kernel.
+// Each choice has two forms that store the same bits and differ only in how
+// operands reach the arithmetic (stage F explains each one):
+//   - D16: bias values by ldmatrix.x4.trans instead of 16-bit shared loads.
+//   - D16: the first slot's FP32 dS kept in registers for the dBias pair sum.
+//   - D16 and D32: the exponent input is selected instead of the exponential.
+// The first two keep more values live in registers. Under the kernel's
+// 128-register bound (two blocks per SM) they are used for D16 only, because
+// for D32 they would add register spills.
+template <int HeadDim>
+__host__ __device__ constexpr bool sr_bias_by_ldmatrix() {
+  return HeadDim == 16;
+}
+
+template <int HeadDim>
+__host__ __device__ constexpr bool sr_pair_sum_in_registers() {
+  return HeadDim == 16;
+}
+
+template <int HeadDim>
+__host__ __device__ constexpr bool sr_select_exp_input() {
+  return HeadDim == 16 || HeadDim == 32;
 }
 
 template <int HeadDim, bool TaskInGridZ, bool OuterEqSeq>
@@ -1136,7 +1224,12 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
   // A. Assign the key block, head, and outer leaf. Here each warp owns
   // 16 key rows, unlike the query-row ownership in the split kernels.
   const int lane_id = threadIdx.x & (kWarpSize - 1);
-  const int warp_id = threadIdx.x / kWarpSize;
+  // All lanes of a warp have the same warp index. Reading lane 0's copy
+  // through a shuffle tells the compiler that the value is warp-uniform, so
+  // it can keep the warp- and warpgroup-derived slot and tile offsets in
+  // uniform registers. All threads are converged here, as the full mask
+  // requires.
+  const int warp_id = __shfl_sync(0xffffffffU, static_cast<int>(threadIdx.x / kWarpSize), 0);
   const int warpgroup_id = warp_id / kWarpsPerBlock;
   const int warp_in_group = warp_id & (kWarpsPerBlock - 1);
   const int wave_task = TaskInGridZ ? blockIdx.z : blockIdx.x;
@@ -1152,9 +1245,11 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
   const int warp_key_start = warp_in_group * kQueryTile;
 
   // Shared layout: resident K | V | double-buffered Q | dO | dS | bias
-  //                | resident masks | two FP32 dBias pair sums.
-  // Q/dO/bias alternate buffers so the next query tile can load during math.
-  // dS is written in [query, key] order for the later dQ multiplication.
+  //                | resident masks | two FP32 dBias pair sums
+  //                | double-buffered FP32 row statistics.
+  // Q/dO/bias/row statistics alternate buffers so the next query tile can
+  // load during math. dS is written in [query, key] order for the later dQ
+  // multiplication.
   extern __shared__ __align__(1024) unsigned char shared_storage[];
   __nv_bfloat16* shared_k = reinterpret_cast<__nv_bfloat16*>(shared_storage);
   __nv_bfloat16* shared_v = shared_k + kOuterLeaf * kSrKeyBlock * HeadDim;
@@ -1164,6 +1259,9 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
   __nv_bfloat16* shared_bias = shared_score_gradients + kOuterLeaf * kSrQueryTile * kSrDsStride;
   float* shared_mask = reinterpret_cast<float*>(shared_bias + 2 * kSrQueryTile * kSrBiasStride);
   float* shared_bias_pair_sums = shared_mask + kOuterLeaf * kSrKeyBlock;
+  // Each buffer is [slot][logsumexp, delta][query]: kSrRowStatsPerBuffer
+  // values, copied in stage D and read in stage F.
+  float* shared_row_stats = shared_bias_pair_sums + 2 * kSrQueryTile * kSrTreeStride;
 
   const int64_t plane_base =
       (((static_cast<int64_t>(wave_leaf) * batch_capacity + local_batch) * heads + head)
@@ -1204,10 +1302,13 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
     sr_mbarrier_init(&staging_barriers[1]);
     sr_mbarrier_init_fence();
   }
-  for (int element = threadIdx.x; element < staged_slots * kSrKeyBlock; element += kThreadsWg) {
-    const int slot = element / kSrKeyBlock;
-    const int key = element - slot * kSrKeyBlock;
-    shared_mask[element] = mask[slot_plane(slot) * sequence + key_start + key];
+  // There are at most kOuterLeaf * kSrKeyBlock = 256 mask values for 256
+  // threads, so thread t copies value t (slot t / 64, key t % 64) directly.
+  static_assert(kOuterLeaf * kSrKeyBlock <= kThreadsWg, "one mask value per thread");
+  if (static_cast<int>(threadIdx.x) < staged_slots * kSrKeyBlock) {
+    const int slot = static_cast<int>(threadIdx.x / kSrKeyBlock);
+    const int key = static_cast<int>(threadIdx.x % kSrKeyBlock);
+    shared_mask[threadIdx.x] = mask[slot_plane(slot) * sequence + key_start + key];
   }
   // Publish the barrier initialization before any thread waits on it.
   __syncthreads();
@@ -1255,11 +1356,13 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
     }
   }
 
-  // D. Stage one 32-query step into buffer `parity`.
-  // Thread 0 issues TMA loads of the Q and dO tiles of every staged slot
-  // (and, for the first step, the block's resident K/V tiles) and announces
-  // their total bytes on that buffer's barrier. All threads then copy the
-  // bias tile with 16-byte cp.async into rows of kSrBiasStride elements.
+  // D. Stage one 32-query step into buffer `parity`:
+  //   - TMA: the Q and dO tiles of every staged slot (and, for the first
+  //     step, the block's resident K/V tiles), counted on that buffer's
+  //     barrier;
+  //   - 16-byte cp.async: the BF16 bias tile, into rows of kSrBiasStride;
+  //   - 4-byte cp.async: the FP32 logsumexp and delta of the step's queries.
+  // The two cp.async parts form one commit group per step.
   constexpr uint32_t kQueryTileBytes = kSrQueryTile * HeadDim * sizeof(__nv_bfloat16);
   constexpr uint32_t kKeyTileBytes = kSrKeyBlock * HeadDim * sizeof(__nv_bfloat16);
   const auto stage_query_step = [&](int query_start, int parity, bool with_key_value) {
@@ -1267,43 +1370,91 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
     __nv_bfloat16* staging_d_output_buffer =
         shared_d_output + parity * kOuterLeaf * kSrQueryTile * HeadDim;
     __nv_bfloat16* staging_bias_buffer = shared_bias + parity * kSrQueryTile * kSrBiasStride;
-    if (threadIdx.x == 0) {
-      // The block barrier before this call finished every read of this
-      // buffer; the proxy fence orders those reads before the TMA writes.
-      wg_proxy_fence();
-      const uint32_t step_bytes =
-          staged_slots * (2 * kQueryTileBytes + (with_key_value ? 2 * kKeyTileBytes : 0U));
-      sr_mbarrier_expect_bytes(&staging_barriers[parity], step_bytes);
-      for (int slot = 0; slot < staged_slots; ++slot) {
+    // TMA issue is spread over the eight warps: lane 0 of warp w loads one
+    // tile of slot w / 2, Q for even w and dO for odd w, plus that slot's K
+    // or V tile on the first step. A single issuing thread would serialize
+    // all 8 (first step: 16) loads and their address arithmetic in warp 0
+    // while the rest of warpgroup 0 waits for it at the first WGMMA; spread
+    // out, each warp adds only its own one or two loads.
+    // Thread 0 makes the barrier's single arrival, with the total byte count
+    // of the step. A load issued by another warp may complete before that
+    // arrival; the barrier's transaction count is then negative for a while,
+    // which the mbarrier permits, and the phase cannot complete before the
+    // pending arrival.
+    static_assert(kThreadsWg / kWarpSize == 2 * kOuterLeaf, "one Q or dO tile per warp");
+    if (lane_id == 0) {
+      const int issue_slot = warp_id >> 1;
+      if (threadIdx.x == 0) {
+        const uint32_t step_bytes =
+            staged_slots * (2 * kQueryTileBytes + (with_key_value ? 2 * kKeyTileBytes : 0U));
+        sr_mbarrier_expect_bytes(&staging_barriers[parity], step_bytes);
+      }
+      if (issue_slot < staged_slots) {
+        // The block barrier before this call finished every read of this
+        // buffer; each issuing lane's proxy fence orders those reads before
+        // its own TMA writes.
+        wg_proxy_fence();
         // slot_plane < batch * outer, which the launcher checks fits int32.
-        const int plane = static_cast<int>(slot_plane(slot));
-        sr_tma_load_tile(
-            &q_map, staging_q_buffer + slot * kSrQueryTile * HeadDim, &staging_barriers[parity],
-            query_start, head, plane);
-        sr_tma_load_tile(
-            &d_output_map, staging_d_output_buffer + slot * kSrQueryTile * HeadDim,
-            &staging_barriers[parity], query_start, head, plane);
-        if (with_key_value) {
+        const int plane = static_cast<int>(slot_plane(issue_slot));
+        if ((warp_id & 1) == 0) {
           sr_tma_load_tile(
-              &k_map, shared_k + slot * kSrKeyBlock * HeadDim, &staging_barriers[parity],
-              key_start, head, plane);
+              &q_map, staging_q_buffer + issue_slot * kSrQueryTile * HeadDim,
+              &staging_barriers[parity], query_start, head, plane);
+          if (with_key_value) {
+            sr_tma_load_tile(
+                &k_map, shared_k + issue_slot * kSrKeyBlock * HeadDim, &staging_barriers[parity],
+                key_start, head, plane);
+          }
+        } else {
           sr_tma_load_tile(
-              &v_map, shared_v + slot * kSrKeyBlock * HeadDim, &staging_barriers[parity],
-              key_start, head, plane);
+              &d_output_map, staging_d_output_buffer + issue_slot * kSrQueryTile * HeadDim,
+              &staging_barriers[parity], query_start, head, plane);
+          if (with_key_value) {
+            sr_tma_load_tile(
+                &v_map, shared_v + issue_slot * kSrKeyBlock * HeadDim, &staging_barriers[parity],
+                key_start, head, plane);
+          }
         }
       }
     }
-    for (int chunk = threadIdx.x; chunk < kSrQueryTile * (kSrKeyBlock / 8); chunk += kThreadsWg) {
-      const int row = chunk / (kSrKeyBlock / 8);
-      const int key = (chunk - row * (kSrKeyBlock / 8)) * 8;
+    // Bias tile: 32 rows of 8 sixteen-byte chunks = 256 chunks for 256
+    // threads, so thread t copies chunk t (row t / 8, keys 8 * (t % 8)..).
+    static_assert(kSrQueryTile * (kSrKeyBlock / 8) == kThreadsWg, "one bias chunk per thread");
+    {
+      const int row = static_cast<int>(threadIdx.x / (kSrKeyBlock / 8));
+      const int key = static_cast<int>(threadIdx.x % (kSrKeyBlock / 8)) * 8;
       sr_cp_async_16(
           staging_bias_buffer + row * kSrBiasStride + key,
           bias + bias_base + static_cast<int64_t>(query_start + row) * sequence + key_start + key);
+    }
+    // Row statistics: thread t copies element t of the buffer, i.e. slot
+    // t / 64, statistic (t / 32) % 2 (0 = logsumexp, 1 = delta), query
+    // t % 32 of this step. Stage F reads them from shared memory instead of
+    // issuing 32 global loads per thread and step. A single outer stages
+    // only slot 0, the only slot stage F then reads.
+    {
+      const int stats_slot = static_cast<int>(threadIdx.x / (2 * kSrQueryTile));
+      const int stats_kind = static_cast<int>(threadIdx.x / kSrQueryTile) & 1;
+      const int stats_query = static_cast<int>(threadIdx.x % kSrQueryTile);
+      if (stats_slot < staged_slots) {
+        const float* stats_source = stats_kind == 0 ? logsumexp : delta;
+        // The [B, O, H, N] index of (slot plane, head, query).
+        const int64_t stats_index = (slot_plane(stats_slot) * heads + head)
+                                        * static_cast<int64_t>(sequence)
+                                    + query_start + stats_query;
+        sr_cp_async_4(
+            shared_row_stats + parity * kSrRowStatsPerBuffer + threadIdx.x,
+            stats_source + stats_index);
+      }
     }
     sr_cp_async_commit();
   };
 
   stage_query_step(query_base, 0, /*with_key_value=*/true);
+  // Stage H stores BF16 pairs with 32-bit stores. plane_tile_base, row * N,
+  // and the key offsets are all even (N % 64 == 0), so each pair is 4-byte
+  // aligned whenever the workspace base is.
+  const bool workspace_pairs_aligned = (reinterpret_cast<uintptr_t>(workspace) & 3U) == 0;
 
   const int query_end = query_base + query_rows;
 #pragma unroll 1
@@ -1313,10 +1464,17 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
     // Complete the current buffer, then prefetch into the other buffer.
     // Each barrier completes once per use of its buffer, so its phase bit
     // flips every second step: step 0, 1, 2, 3 -> phase 0, 0, 1, 1.
-    // The proxy fence follows the forward kernel's pattern after TMA waits.
+    // No proxy fence is needed after the wait. TMA writes that complete on
+    // the barrier (complete_tx) are visible to every thread that observes
+    // the completed phase, and no data written through the generic proxy is
+    // later read by the async proxy: dS and the pair sums are written and
+    // read by threads, while Q/K/V/dO are written by TMA and read by WGMMA
+    // and ldmatrix. The cp.async data (bias, row statistics) is published by
+    // the group wait and the block barrier. The fence that orders this
+    // step's reads of a buffer before its next TMA overwrite is issued by
+    // the loading lanes in stage D.
     sr_cp_async_wait_all();
     sr_mbarrier_wait(&staging_barriers[parity], (step >> 1) & 1);
-    wg_proxy_fence();
     __syncthreads();
     if (query_start + kSrQueryTile < query_end) {
       stage_query_step(query_start + kSrQueryTile, parity ^ 1, /*with_key_value=*/false);
@@ -1325,6 +1483,11 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
     const __nv_bfloat16* current_d_output_buffer =
         shared_d_output + parity * kOuterLeaf * kSrQueryTile * HeadDim;
     const __nv_bfloat16* current_bias_buffer = shared_bias + parity * kSrQueryTile * kSrBiasStride;
+    const float* current_row_stats = shared_row_stats + parity * kSrRowStatsPerBuffer;
+    // With sr_pair_sum_in_registers (D16), each thread keeps the FP32 dS of
+    // its warpgroup's first slot here until the second slot adds to it
+    // (stage F). Indexed [column][half * 2 + pair] like score_fragments.
+    float first_slot_score_gradients[kSrQueryTile / 8][4];
 #pragma unroll
     for (int local_slot = 0; local_slot < kSlotsPerWarpgroup; ++local_slot) {
       const int slot = warpgroup_id * kSlotsPerWarpgroup + local_slot;
@@ -1384,7 +1547,47 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
           shared_score_gradients + slot * kSrQueryTile * kSrDsStride;
       const float slot_valid_multiplier = slot_is_active(slot) ? 1.0F : 0.0F;
       const float* shared_slot_mask = shared_mask + slot * kSrKeyBlock;
-      const int64_t stats_base = (slot_plane(slot) * heads + head) * static_cast<int64_t>(sequence);
+      // D16 reads its 16 BF16 bias values per slot with two ldmatrix.x4.trans
+      // instead of 16 16-bit shared loads. bias_pairs[column][half] packs
+      // bias[query][key] for key = warp_key_start + 8 * half + lane / 4 and
+      // query = 8 * column + 2 * (lane % 4) + {0 (low half), 1 (high half)}:
+      // the 8x8 block (queries 8 * column.., keys warp_key_start + 8 * half..)
+      // of the [query, key] bias tile, transposed into the accumulator layout.
+      // Matrix m of load column_pair is block (column 2 * column_pair + m / 2,
+      // half m % 2); lanes 8m..8m+7 address its eight query rows.
+      uint32_t bias_pairs[kSrQueryTile / 8][2];
+      if constexpr (sr_bias_by_ldmatrix<HeadDim>()) {
+        const int matrix = lane_id >> 3;
+        const int row_in_matrix = lane_id & 7;
+#pragma unroll
+        for (int column_pair = 0; column_pair < kSrQueryTile / 16; ++column_pair) {
+          const int column = column_pair * 2 + (matrix >> 1);
+          const int half = matrix & 1;
+          uint32_t loaded[4];
+          ldmatrix_x4_trans(
+              shared_u32(
+                  current_bias_buffer + (column * 8 + row_in_matrix) * kSrBiasStride
+                  + warp_key_start + half * 8),
+              loaded);
+          bias_pairs[column_pair * 2][0] = loaded[0];
+          bias_pairs[column_pair * 2][1] = loaded[1];
+          bias_pairs[column_pair * 2 + 1][0] = loaded[2];
+          bias_pairs[column_pair * 2 + 1][1] = loaded[3];
+        }
+      }
+      // This slot's staged row statistics: logsumexp at [0, 32) and delta at
+      // [32, 64). A thread's two queries 8 * column + 2 * (lane % 4) + {0, 1}
+      // are adjacent, so each statistic pair is one aligned 8-byte load.
+      const float* slot_row_stats = current_row_stats + slot * (2 * kSrQueryTile);
+      float2 row_logsumexp_pairs[kSrQueryTile / 8];
+      float2 row_delta_pairs[kSrQueryTile / 8];
+#pragma unroll
+      for (int column = 0; column < kSrQueryTile / 8; ++column) {
+        const int pair_query = column * 8 + lane_in_row_group * 2;
+        row_logsumexp_pairs[column] = *reinterpret_cast<const float2*>(slot_row_stats + pair_query);
+        row_delta_pairs[column] =
+            *reinterpret_cast<const float2*>(slot_row_stats + kSrQueryTile + pair_query);
+      }
       // score_fragments become dS^T; dp_fragments become P^T. Round these
       // operands to BF16 after forming FP32 dS and its dBias contribution.
       uint32_t packed_probabilities[kSrQueryTile / 8][2];
@@ -1398,18 +1601,44 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
 #pragma unroll
           for (int pair = 0; pair < 2; ++pair) {
             const int query_in_tile = column * 8 + lane_in_row_group * 2 + pair;
-            const int query = query_start + query_in_tile;
             const int index = half * 2 + pair;
-            const int64_t stats = stats_base + query;
-            const float row_logsumexp = logsumexp[stats];
-            const float value =
-                score_fragments[column].values[index] * attention_scale + mask_value
-                + __bfloat162float(current_bias_buffer[query_in_tile * kSrBiasStride + key_row]);
-            const float probability = row_logsumexp == -std::numeric_limits<float>::infinity()
-                                          ? 0.0F
-                                          : __expf(value - row_logsumexp);
-            float score_gradient =
-                probability * (dp_fragments[column].values[index] - delta[stats]);
+            // Bit copies of logsumexp and delta at (slot plane, head, query).
+            const float row_logsumexp =
+                pair == 0 ? row_logsumexp_pairs[column].x : row_logsumexp_pairs[column].y;
+            const float row_delta =
+                pair == 0 ? row_delta_pairs[column].x : row_delta_pairs[column].y;
+            float value;
+            if constexpr (sr_bias_by_ldmatrix<HeadDim>()) {
+              // The low (pair 0) or high (pair 1) BF16 half, widened by the
+              // same __bfloat162float as the 16-bit-load form below.
+              const float bias_value = __bfloat162float(__ushort_as_bfloat16(
+                  static_cast<unsigned short>(pair == 0 ? (bias_pairs[column][half] & 0xFFFFU)
+                                                        : (bias_pairs[column][half] >> 16))));
+              value =
+                  score_fragments[column].values[index] * attention_scale + mask_value + bias_value;
+            } else {
+              value = score_fragments[column].values[index] * attention_scale + mask_value
+                      + __bfloat162float(
+                          current_bias_buffer[query_in_tile * kSrBiasStride + key_row]);
+            }
+            float probability;
+            if constexpr (sr_select_exp_input<HeadDim>()) {
+              // Select the exponent input instead of the result; this removes
+              // the predication around the ex2 expansion. For logsumexp !=
+              // -inf both forms evaluate __expf(value - logsumexp). For
+              // logsumexp == -inf, __expf(-inf) evaluates ex2.approx(-inf),
+              // which is +0.0 exactly: the same bits as the 0.0F of the other
+              // form, whatever value is (finite, infinite, or NaN).
+              probability = __expf(
+                  row_logsumexp == -std::numeric_limits<float>::infinity()
+                      ? -std::numeric_limits<float>::infinity()
+                      : value - row_logsumexp);
+            } else {
+              probability = row_logsumexp == -std::numeric_limits<float>::infinity()
+                                ? 0.0F
+                                : __expf(value - row_logsumexp);
+            }
+            float score_gradient = probability * (dp_fragments[column].values[index] - row_delta);
             if constexpr (!OuterEqSeq) {
               score_gradient *= slot_valid_multiplier;
             }
@@ -1419,14 +1648,27 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
             }
             dp_fragments[column].values[index] = p_value;
             score_fragments[column].values[index] = score_gradient;
+            // dBias pair sum of this warpgroup's two slots: the first slot's
+            // FP32 dS, then __fadd_rn(first, second) in the second slot.
             const int cell = query_in_tile * kSrTreeStride + key_row;
-            if (local_slot == 0) {
-              shared_bias_pair_sum[cell] = score_gradient;
+            if constexpr (sr_pair_sum_in_registers<HeadDim>()) {
+              // D16 keeps the first slot's dS in registers instead of storing
+              // it and reloading it from the same shared cell. No other
+              // thread writes that cell before the block barrier after this
+              // loop, so the sum's operands are unchanged.
+              if (local_slot == 0) {
+                first_slot_score_gradients[column][index] = score_gradient;
+              } else {
+                shared_bias_pair_sum[cell] =
+                    __fadd_rn(first_slot_score_gradients[column][index], score_gradient);
+              }
             } else {
-              shared_bias_pair_sum[cell] = __fadd_rn(shared_bias_pair_sum[cell], score_gradient);
+              if (local_slot == 0) {
+                shared_bias_pair_sum[cell] = score_gradient;
+              } else {
+                shared_bias_pair_sum[cell] = __fadd_rn(shared_bias_pair_sum[cell], score_gradient);
+              }
             }
-            shared_score_gradient_tile[query_in_tile * kSrDsStride + key_row] =
-                __float2bfloat16_rn(score_gradient);
           }
           packed_probabilities[column][half] = pack_bf16_pair(
               dp_fragments[column].values[half * 2],
@@ -1434,6 +1676,30 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
           packed_score_gradients[column][half] = pack_bf16_pair(
               score_fragments[column].values[half * 2],
               score_fragments[column].values[half * 2 + 1]);
+        }
+      }
+      // Write BF16 dS in [query, key] order for stage I. The packed operand
+      // registers already hold the round-to-nearest BF16 of each FP32 dS.
+      // packed_score_gradients[column][half] is the 8x8 block (keys
+      // warp_key_start + 8 * half + 0..7, queries 8 * column + 0..7) in the
+      // accumulator layout; stmatrix.trans stores its column j (query
+      // 8 * column + j) as eight consecutive keys of dS row j. Matrix m of
+      // store column_pair is block (column 2 * column_pair + m / 2, half m % 2).
+      {
+        const int matrix = lane_id >> 3;
+        const int row_in_matrix = lane_id & 7;
+#pragma unroll
+        for (int column_pair = 0; column_pair < kSrQueryTile / 16; ++column_pair) {
+          const int column = column_pair * 2 + (matrix >> 1);
+          const int half = matrix & 1;
+          const int query_in_tile = column * 8 + row_in_matrix;
+          const int key = warp_key_start + half * 8;
+          stmatrix_x4_trans(
+              shared_u32(shared_score_gradient_tile + query_in_tile * kSrDsStride + key),
+              packed_score_gradients[column_pair * 2][0],
+              packed_score_gradients[column_pair * 2][1],
+              packed_score_gradients[column_pair * 2 + 1][0],
+              packed_score_gradients[column_pair * 2 + 1][1]);
         }
       }
 
@@ -1451,23 +1717,48 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
         score_gradient_fragment[1] = packed_score_gradients[chunk * 2][1];
         score_gradient_fragment[2] = packed_score_gradients[chunk * 2 + 1][0];
         score_gradient_fragment[3] = packed_score_gradients[chunk * 2 + 1][1];
+        // One .x4 load per operand covers channel tiles 2 * tile_pair and
+        // 2 * tile_pair + 1. Each tile issues dV then dK, and each
+        // accumulator receives its query chunks in ascending order.
 #pragma unroll
-        for (int tile = 0; tile < HeadDim / 8; ++tile) {
-          uint32_t b_fragment[2];
-          ldmatrix_b_rowtrans_sw_sr<HeadDim>(
-              shared_d_output_tile,
-              chunk * 16,
-              tile * 8,
-              lane_id,
-              b_fragment);
-          mma_m16n8k16(dv_accumulators[local_slot][tile], probability_fragment, b_fragment);
-          ldmatrix_b_rowtrans_sw_sr<HeadDim>(
-              shared_q_tile,
-              chunk * 16,
-              tile * 8,
-              lane_id,
-              b_fragment);
-          mma_m16n8k16(dk_accumulators[local_slot][tile], score_gradient_fragment, b_fragment);
+        for (int tile_pair = 0; tile_pair < HeadDim / 16; ++tile_pair) {
+          uint32_t d_output_two_tiles[4];
+          uint32_t q_two_tiles[4];
+          ldmatrix_b_rowtrans_sw_sr_x4<HeadDim>(
+              shared_d_output_tile, chunk * 16, tile_pair * 16, lane_id, d_output_two_tiles);
+          ldmatrix_b_rowtrans_sw_sr_x4<HeadDim>(
+              shared_q_tile, chunk * 16, tile_pair * 16, lane_id, q_two_tiles);
+#pragma unroll
+          for (int tile_in_pair = 0; tile_in_pair < 2; ++tile_in_pair) {
+            const int tile = tile_pair * 2 + tile_in_pair;
+            const uint32_t d_output_fragment[2] = {
+                d_output_two_tiles[tile_in_pair * 2], d_output_two_tiles[tile_in_pair * 2 + 1]};
+            const uint32_t q_fragment[2] = {
+                q_two_tiles[tile_in_pair * 2], q_two_tiles[tile_in_pair * 2 + 1]};
+            mma_m16n8k16(
+                dv_accumulators[local_slot][tile], probability_fragment, d_output_fragment);
+            mma_m16n8k16(dk_accumulators[local_slot][tile], score_gradient_fragment, q_fragment);
+          }
+        }
+      }
+    }
+    if constexpr (sr_pair_sum_in_registers<HeadDim>()) {
+      // A single outer skips the second slot, so the first slot's dS is the
+      // complete contribution: write it to the pair-sum cells that stage H
+      // reads. Only warpgroup 0 ran slot 0; warpgroup 1 ran no slot.
+      if (single_outer && warpgroup_id == 0) {
+#pragma unroll
+        for (int column = 0; column < kSrQueryTile / 8; ++column) {
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+              const int key_row = warp_key_start + lane_row + half * 8;
+              const int query_in_tile = column * 8 + lane_in_row_group * 2 + pair;
+              shared_bias_pair_sums[query_in_tile * kSrTreeStride + key_row] =
+                  first_slot_score_gradients[column][half * 2 + pair];
+            }
+          }
         }
       }
     }
@@ -1479,17 +1770,52 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
     // With a single outer, only its contribution was initialized and is read.
     const int64_t plane_tile_base =
         plane_base + static_cast<int64_t>(query_start - query_base) * sequence + key_start;
-    for (int element = threadIdx.x; element < kSrQueryTile * kSrKeyBlock; element += kThreadsWg) {
-      const int row = element / kSrKeyBlock;
-      const int key = element - row * kSrKeyBlock;
-      const int cell = row * kSrTreeStride + key;
-      const float tile_sum = single_outer
-                                 ? shared_bias_pair_sums[cell]
-                                 : __fadd_rn(
-                                       shared_bias_pair_sums[cell],
-                                       shared_bias_pair_sums[kSrQueryTile * kSrTreeStride + cell]);
-      workspace[plane_tile_base + static_cast<int64_t>(row) * sequence + key] =
-          __float2bfloat16_rn(tile_sum);
+    if (workspace_pairs_aligned) {
+      // Thread t owns keys 2 * (t % 32) and 2 * (t % 32) + 1 of rows
+      // t / 32 + 8 * pass, pass = 0..3, so each warp covers one 64-key row
+      // per pass (256 contiguous shared bytes, 128 contiguous workspace
+      // bytes). Each key gets one __fadd_rn of its two pair sums (none for a
+      // single outer) and one round-to-nearest BF16 conversion
+      // (pack_bf16_pair converts each half separately). Unsigned thread
+      // indices keep the row/key split to plain shifts.
+      constexpr unsigned kKeyPairs = kSrKeyBlock / 2;
+      constexpr int kRowsPerPass = kThreadsWg / kKeyPairs;
+      static_assert(kSrQueryTile % kRowsPerPass == 0, "whole leaf-store passes");
+      const int pair_row = static_cast<int>(threadIdx.x / kKeyPairs);
+      const int pair_key = static_cast<int>(threadIdx.x % kKeyPairs) * 2;
+      const float* first_pair_sums = shared_bias_pair_sums + pair_row * kSrTreeStride + pair_key;
+      __nv_bfloat16* leaf_row =
+          workspace + plane_tile_base + static_cast<int64_t>(pair_row) * sequence + pair_key;
+      const int64_t pass_stride = static_cast<int64_t>(kRowsPerPass) * sequence;
+#pragma unroll
+      for (int pass = 0; pass < kSrQueryTile / kRowsPerPass; ++pass) {
+        const float2 first_pair =
+            *reinterpret_cast<const float2*>(first_pair_sums + pass * kRowsPerPass * kSrTreeStride);
+        float tile_sum_low = first_pair.x;
+        float tile_sum_high = first_pair.y;
+        if (!single_outer) {
+          const float2 second_pair = *reinterpret_cast<const float2*>(
+              first_pair_sums + kSrQueryTile * kSrTreeStride + pass * kRowsPerPass * kSrTreeStride);
+          tile_sum_low = __fadd_rn(first_pair.x, second_pair.x);
+          tile_sum_high = __fadd_rn(first_pair.y, second_pair.y);
+        }
+        *reinterpret_cast<uint32_t*>(leaf_row + pass * pass_stride) =
+            pack_bf16_pair(tile_sum_low, tile_sum_high);
+      }
+    } else {
+      // A workspace base that is not 4-byte aligned: one BF16 store per key.
+      for (int element = threadIdx.x; element < kSrQueryTile * kSrKeyBlock; element += kThreadsWg) {
+        const int row = element / kSrKeyBlock;
+        const int key = element - row * kSrKeyBlock;
+        const int cell = row * kSrTreeStride + key;
+        const float tile_sum =
+            single_outer ? shared_bias_pair_sums[cell]
+                         : __fadd_rn(
+                               shared_bias_pair_sums[cell],
+                               shared_bias_pair_sums[kSrQueryTile * kSrTreeStride + cell]);
+        workspace[plane_tile_base + static_cast<int64_t>(row) * sequence + key] =
+            __float2bfloat16_rn(tile_sum);
+      }
     }
 
     // I. Compute this key block's dQ partial from BF16(dS) K over 64 keys.
@@ -1513,16 +1839,20 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
         for (int chunk = 0; chunk < kSrKeyBlock / 16; ++chunk) {
           uint32_t a_fragment[4];
           ldmatrix_a16x16(shared_score_gradient_tile, kSrDsStride, chunk * 16, lane_id, a_fragment);
+          // One .x4 load covers channel tiles 2 * tile_pair and
+          // 2 * tile_pair + 1; every dQ accumulator receives the key chunks
+          // 0, 1, 2, 3 in order.
 #pragma unroll
-          for (int tile = 0; tile < HeadDim / 8; ++tile) {
-            uint32_t key_fragment[2];
-            ldmatrix_b_keytrans_sw<HeadDim>(
-                shared_k_tile,
-                chunk * 16,
-                tile * 8,
-                lane_id,
-                key_fragment);
-            mma_m16n8k16(dq_accumulators[tile], a_fragment, key_fragment);
+          for (int tile_pair = 0; tile_pair < HeadDim / 16; ++tile_pair) {
+            uint32_t key_two_tiles[4];
+            ldmatrix_b_keytrans_sw_x4<HeadDim>(
+                shared_k_tile, chunk * 16, tile_pair * 16, lane_id, key_two_tiles);
+#pragma unroll
+            for (int tile_in_pair = 0; tile_in_pair < 2; ++tile_in_pair) {
+              const uint32_t key_fragment[2] = {
+                  key_two_tiles[tile_in_pair * 2], key_two_tiles[tile_in_pair * 2 + 1]};
+              mma_m16n8k16(dq_accumulators[tile_pair * 2 + tile_in_pair], a_fragment, key_fragment);
+            }
           }
         }
         // Each key block owns one dQ-sized partial; within it an element
@@ -2384,12 +2714,13 @@ void launch_sr(
     QkvStrides qkv_strides,
     cudaStream_t stream) {
   // K | V | double-buffered Q | dO | dS | double-buffered bias (BF16), then
-  // masks | two FP32 dBias pair-sum tiles. The order matches the kernel.
+  // masks | two FP32 dBias pair-sum tiles | double-buffered FP32 row
+  // statistics (2 KiB). The order matches the kernel.
   constexpr int kSharedBytesSr =
       (2 * kOuterLeaf * kSrKeyBlock * HeadDim + 4 * kOuterLeaf * kSrQueryTile * HeadDim
        + kOuterLeaf * kSrQueryTile * kSrDsStride + 2 * kSrQueryTile * kSrBiasStride)
           * static_cast<int>(sizeof(__nv_bfloat16))
-      + (kOuterLeaf * kSrKeyBlock + 2 * kSrQueryTile * kSrTreeStride)
+      + (kOuterLeaf * kSrKeyBlock + 2 * kSrQueryTile * kSrTreeStride + 2 * kSrRowStatsPerBuffer)
             * static_cast<int>(sizeof(float));
   const float attention_scale = 1.0F / std::sqrt(static_cast<float>(io_head_dim));
   const int leaves = (outer_count + kOuterLeaf - 1) / kOuterLeaf;

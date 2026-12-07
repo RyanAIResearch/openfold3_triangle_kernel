@@ -33,8 +33,8 @@
 // D = head channels. O need not equal N. Bias is shared across O; the mask
 // is shared across heads and query rows within each (B, O) plane.
 // Typical mask values are 0 and -inf or a large negative finite value.
-// The zero-weight special case tests scores for true -inf; finite negative
-// masks follow ordinary softmax arithmetic, including fully masked rows.
+// A score of exactly -inf has weight exactly zero; finite negative masks
+// follow ordinary softmax arithmetic, including fully masked rows.
 //
 // Reading guide:
 //   - Start at turbopairformer_triangle_forward_impl for validation/dispatch.
@@ -339,23 +339,43 @@ __device__ __forceinline__ void wgmma_m64n64k16(
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(descriptor_b), "r"(accumulate));
 }
 
-// Load a V fragment from the swizzled TMA layout. Each row has HeadDim/8
-// chunks of 16 bytes. The XOR selects the stored chunk for this row and
-// channel; its row term advances every 128 bytes.
+// V tile layout written by TMA: each key row holds HeadDim / 8 chunks of
+// 16 bytes (8 channels). Channel chunk c of key row k is stored at chunk
+// position c ^ (((k * HeadDim) >> 6) & (HeadDim / 8 - 1)); the XOR term
+// advances every 128 bytes.
+//
+// One PV step reads the B operands of two adjacent 8-channel output tiles,
+// 2 * output_tile_pair and 2 * output_tile_pair + 1, for 16 keys with a
+// single ldmatrix.x4.trans: lanes 0-15 address keys 0-15 of the even tile
+// (result registers 0 and 1), lanes 16-31 the same keys of the odd tile
+// (registers 2 and 3). Each register pair is the B fragment of one
+// m16n8k16 MMA.
+//
+// This returns the lane's byte offset from the tile start for the first
+// 16-key chunk. The XOR term depends only on lane & 15: a 16-key step adds
+// HeadDim / 4 to (k * HeadDim) >> 6, a multiple of HeadDim / 8. Key chunk j
+// is therefore exactly j * 32 * HeadDim bytes further, for every lane.
 template <int HeadDim>
-__device__ __forceinline__ void ldmatrix_b_keytrans_sw(
-    const __nv_bfloat16* tile,
-    int key_start,
-    int dim_start,
-    int lane,
-    uint32_t (&frag)[2]) {
+__device__ __forceinline__ uint32_t v_lane_byte_offset(int output_tile_pair, int lane) {
     constexpr int kAtoms = HeadDim / 8;
-    const int key = key_start + (lane & 15);
-    const int atom = (dim_start >> 3) ^ (((key * HeadDim) >> 6) & (kAtoms - 1));
-    const uint32_t addr = shared_u32(tile + key * HeadDim + atom * 8);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(frag[0]), "=r"(frag[1])
-                 : "r"(addr));
+    const int key = lane & 15;
+    const int channel_chunk = output_tile_pair * 2 + (lane >> 4);
+    const int atom = channel_chunk ^ (((key * HeadDim) >> 6) & (kAtoms - 1));
+    return static_cast<uint32_t>((key * HeadDim + atom * 8) * sizeof(__nv_bfloat16));
+}
+
+// ldmatrix.x4.trans at a precomputed shared-memory byte address.
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t shared_address, uint32_t (&frag)[4]) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
+                 : "r"(shared_address));
+}
+
+// ldmatrix.x4 (not transposed) at a precomputed shared-memory byte address.
+__device__ __forceinline__ void ldmatrix_x4(uint32_t shared_address, uint32_t (&frag)[4]) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
+                 : "r"(shared_address));
 }
 
 // Load a 3-D TMA box. Coordinates are ordered from innermost to outermost.
@@ -376,26 +396,52 @@ __device__ __forceinline__ void tma_load_3d_box(
         "r"(shared_u32(bar)));
 }
 
-// Load a 16x16 bias tile into the same register layout as the scores.
-// The shared tile uses a 128-byte swizzle: chunk c is stored at c ^ (row & 7).
-// frag[0] and frag[1] cover rows r and r+8 for the lower 8 keys;
-// frag[2] and frag[3] cover the upper 8 keys. Each register holds two BF16
-// values.
-__device__ __forceinline__ void ldmatrix_bias_x4(
-    const __nv_bfloat16* tile,
-    int row_base,
-    int key_pair,
-    int lane,
-    uint32_t (&frag)[4]) {
+// Bias tile layout written by TMA: 64 query rows x 64 keys of BF16, one
+// 128-byte row per query row, in the 128-byte swizzle: the 16-byte chunk c
+// (keys 8c .. 8c + 7) of row r is stored at chunk position c ^ (r & 7).
+//
+// One ldmatrix.x4 loads a 16-row x 16-key bias block of key chunk j (chunks
+// 2j and 2j + 1) in the score accumulator layout: frag[0] and frag[1] cover
+// rows row_base + 0..7 and row_base + 8..15 for the lower 8 keys, frag[2]
+// and frag[3] the same rows for the upper 8 keys. Each register holds two
+// BF16 values, the lower key in bits 0-15.
+//
+// This returns the lane's byte offset from the tile start for key chunk 0.
+// Key chunk j is at (tile address + offset) ^ (j << 5): bit 0 of 2j is
+// clear, so (2j + h) ^ (r & 7) == 2j ^ (h ^ (r & 7)) for the lane's half
+// h = 0 or 1, and XOR-ing the chunk position with 2j is XOR-ing address
+// bits 5-6 with j. The row offset (a multiple of 128) and the 1024-byte
+// aligned tile base never touch bits 4-6, so the XOR applies to the full
+// address.
+__device__ __forceinline__ uint32_t bias_lane_byte_offset(int row_base, int lane) {
     static_assert(
         kBlockN * sizeof(__nv_bfloat16) == 128,
         "bias box rows must span exactly the 128-byte swizzle");
     const int row = row_base + (lane & 7) + ((lane >> 3) & 1) * 8;
-    const int chunk = key_pair * 2 + ((lane >> 4) & 1);
-    const uint32_t addr = shared_u32(tile + row * kBlockN + ((chunk ^ (row & 7)) << 3));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
-                 : "r"(addr));
+    const int chunk = (lane >> 4) & 1;
+    return static_cast<uint32_t>(
+        (row * kBlockN + ((chunk ^ (row & 7)) << 3)) * sizeof(__nv_bfloat16));
+}
+
+// The two helpers below write the TMA kernel's score and LSE arithmetic with
+// explicit-rounding intrinsics. With plain operators, nvcc decides from the
+// surrounding code whether a * b + c becomes one FMA or a rounded multiply
+// and a rounded add, and the two give different bits. The intrinsics fix
+// each form. They are the forms the plain-operator code of this kernel
+// compiled to, so the kernel's results are unchanged by writing them out.
+
+// score * attention_scale + mask + bias: one FMA for score * scale + mask,
+// then a separately rounded add of the bias.
+__device__ __forceinline__ float scale_and_add_mask_bias(
+    float score, float attention_scale, float mask_value, float bias_value) {
+    return __fadd_rn(__fmaf_rn(score, attention_scale, mask_value), bias_value);
+}
+
+// LSE = row_max + __logf(weight_sum). __logf(x) is lg2.approx(x) times ln 2
+// rounded to FP32 (0x3F317218); that product and the add of row_max form one
+// FMA.
+__device__ __forceinline__ float log_sum_exp(float row_max, float weight_sum) {
+    return __fmaf_rn(__log2f(weight_sum), __int_as_float(0x3F317218), row_max);
 }
 
 // Reduce across the four lanes that hold values from the same query row.
@@ -426,6 +472,8 @@ __device__ __forceinline__ float quad_sum(float value) {
 //   l      = alpha * l + sum(p)
 //   o      = alpha * o + BF16(p) @ V_tile
 //   m      = m_next
+// The cp.async kernel tests for the two zero cases; the TMA kernel gets the
+// same zeros from exp(-inf) with a per-row safe maximum (its Stage 4).
 // The state and reductions are FP32. Before PV, p is rounded to BF16;
 // the denominator sums the FP32 weights. The epilogue writes
 // BF16(o / l), LSE = m + log(l), and optionally the output rounding
@@ -870,14 +918,42 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
     // Each warp loads its 16 Q rows into shared memory, then into registers.
     // These register fragments are reused for every key tile.
     // Invalid query rows borrow row 0; their outputs are never stored.
-    for (int element_index = lane_id; element_index < kRowsPerWarp * HeadDim;
-         element_index += kWarpSize) {
-        const int row = element_index / HeadDim;
-        const int channel = element_index - row * HeadDim;
-        const int query_row =
-            (NoPartialTiles || warp_query_start + row < sequence) ? warp_query_start + row : 0;
-        shared_warp_q[row * kQueryRowStride + channel] =
-            q[q_head_offset + query_row * qkv_strides.row + channel];
+    //
+    // Fast path: copy 8 channels (16 bytes) per load and store. The plane,
+    // head, and row strides are multiples of HeadDim (16, 32, or 64), so every
+    // 8-channel chunk starts at a Q element offset that is a multiple of 8,
+    // and every shared Q row starts on a 16-byte boundary (row stride
+    // HeadDim + 8 elements, region 1024-byte aligned). Only the base pointer
+    // q can break 16-byte alignment; then the 2-byte copy runs instead. Both
+    // copies put the same bits in the same shared-memory positions.
+    const bool q_is_16_byte_aligned = (reinterpret_cast<std::uintptr_t>(q) & 15U) == 0;
+    if (q_is_16_byte_aligned) {
+        constexpr int kQueryChunksPerRow = HeadDim / 8;
+        // 16 rows x HeadDim / 8 chunks spread over 32 lanes: 1, 2, or 4 chunks
+        // per lane. The fixed trip count lets all loads issue back to back.
+        constexpr int kQueryChunksPerLane = kRowsPerWarp * kQueryChunksPerRow / kWarpSize;
+        static_assert(kRowsPerWarp * kQueryChunksPerRow % kWarpSize == 0);
+#pragma unroll
+        for (int lane_chunk = 0; lane_chunk < kQueryChunksPerLane; ++lane_chunk) {
+            const int chunk_index = lane_id + lane_chunk * kWarpSize;
+            const int row = chunk_index / kQueryChunksPerRow;
+            const int channel = (chunk_index - row * kQueryChunksPerRow) * 8;
+            const int query_row =
+                (NoPartialTiles || warp_query_start + row < sequence) ? warp_query_start + row : 0;
+            *reinterpret_cast<uint4*>(shared_warp_q + row * kQueryRowStride + channel) =
+                *reinterpret_cast<const uint4*>(
+                    q + q_head_offset + query_row * qkv_strides.row + channel);
+        }
+    } else {
+        for (int element_index = lane_id; element_index < kRowsPerWarp * HeadDim;
+             element_index += kWarpSize) {
+            const int row = element_index / HeadDim;
+            const int channel = element_index - row * HeadDim;
+            const int query_row =
+                (NoPartialTiles || warp_query_start + row < sequence) ? warp_query_start + row : 0;
+            shared_warp_q[row * kQueryRowStride + channel] =
+                q[q_head_offset + query_row * qkv_strides.row + channel];
+        }
     }
     // Load the first 64 mask values. All query rows in this block share them;
     // later iterations prefetch the next mask tile.
@@ -979,6 +1055,17 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
     // Separate K/V barriers let V finish later, just before PV needs it.
     // Each iteration ends by publishing the next mask and synchronizing readers.
 
+    // Lane-dependent byte offsets of the bias and V ldmatrix reads. They are
+    // the same for every key tile and buffer slot (each buffer starts on a
+    // 1024-byte boundary), so compute them once; each iteration only adds the
+    // slot's tile address. See bias_lane_byte_offset and v_lane_byte_offset.
+    const uint32_t bias_lane_offset = bias_lane_byte_offset(warp_id * kRowsPerWarp, lane_id);
+    uint32_t v_lane_offsets[HeadDim / 16];
+#pragma unroll
+    for (int output_tile_pair = 0; output_tile_pair < HeadDim / 16; ++output_tile_pair) {
+        v_lane_offsets[output_tile_pair] = v_lane_byte_offset<HeadDim>(output_tile_pair, lane_id);
+    }
+
 #pragma unroll 1
     for (int key_tile_index = 0; key_tile_index < key_tile_count; ++key_tile_index) {
         const int key_tile_start = key_tile_index * kBlockN;
@@ -1057,16 +1144,16 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
         // Each group of four lanes shares two rows and divides their columns.
         const int lane_row_group = lane_id >> 2;
         const int lane_in_row_group = lane_id & 3;
+        // This lane's ldmatrix address for bias key chunk 0 of this tile; key
+        // chunk j is at this address ^ (j << 5) (see bias_lane_byte_offset).
+        const uint32_t bias_lane_address = shared_u32(shared_bias_tile) + bias_lane_offset;
 #pragma unroll
         for (int bias_key_chunk = 0; bias_key_chunk < kBlockN / 16; ++bias_key_chunk) {
             // 16 rows x 16 keys of bias in the accumulator fragment layout.
             uint32_t bias_fragment[4];
             if constexpr (BiasTma) {
-                ldmatrix_bias_x4(
-                    shared_bias_tile,
-                    warp_id * kRowsPerWarp,
-                    bias_key_chunk,
-                    lane_id,
+                ldmatrix_x4(
+                    bias_lane_address ^ (static_cast<uint32_t>(bias_key_chunk) << 5),
                     bias_fragment);
             }
 #pragma unroll
@@ -1087,10 +1174,17 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
                         if (NoPartialTiles || (key_row < sequence && row < sequence)) {
                             float bias_value;
                             if constexpr (BiasTma) {
-                                const __nv_bfloat16* bias_pair_values =
-                                    reinterpret_cast<const __nv_bfloat16*>(
-                                        &bias_fragment[key_subtile * 2 + row_slot]);
-                                bias_value = __bfloat162float(bias_pair_values[pair_element]);
+                                // BF16 -> FP32 is exact: the FP32 value has the BF16
+                                // bits in its upper half and zero lower bits. The
+                                // register holds the lower key's BF16 in bits 0-15
+                                // (shift it up) and the upper key's in bits 16-31
+                                // (clear the lower half). This gives the same bits
+                                // as __bfloat162float for every input, NaN included.
+                                const uint32_t bias_pair_bits =
+                                    bias_fragment[key_subtile * 2 + row_slot];
+                                bias_value = __uint_as_float(
+                                    pair_element == 0 ? (bias_pair_bits << 16)
+                                                      : (bias_pair_bits & 0xFFFF0000U));
                             } else {
                                 // Load bias directly when its layout cannot use TMA.
                                 bias_value = __bfloat162float(
@@ -1098,15 +1192,32 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
                                         [bias_head_offset + static_cast<int64_t>(row) * sequence
                                          + key_row]);
                             }
-                            score_value = score_value * attention_scale
-                                          + (pair_element == 0 ? mask_pair.x : mask_pair.y)
-                                          + bias_value;
+                            score_value = scale_and_add_mask_bias(
+                                score_value,
+                                attention_scale,
+                                pair_element == 0 ? mask_pair.x : mask_pair.y,
+                                bias_value);
                         } else {
                             score_value = -std::numeric_limits<float>::infinity();
                         }
                         score_fragments[score_column_tile].values[row_slot * 2 + pair_element] =
                             score_value;
-                        tile_row_max[row_slot] = fmaxf(tile_row_max[row_slot], score_value);
+                        // The lane's first score of the row starts its maximum
+                        // (the loops are unrolled, so this test is resolved at
+                        // compile time). Starting from fmaxf(-inf, first score)
+                        // would differ only for a NaN first score: the lane
+                        // then holds NaN instead of -inf until its first
+                        // non-NaN score, which fmaxf picks over either. If none
+                        // comes, quad_max and the fmaxf with the running maximum
+                        // (never NaN) in Stage 4 treat NaN like -inf, so the
+                        // updated row maximum is the same either way.
+                        const bool is_first_score_of_lane_row =
+                            bias_key_chunk == 0 && key_subtile == 0 && pair_element == 0;
+                        if (is_first_score_of_lane_row) {
+                            tile_row_max[row_slot] = score_value;
+                        } else {
+                            tile_row_max[row_slot] = fmaxf(tile_row_max[row_slot], score_value);
+                        }
                     }
                 }
             }
@@ -1119,16 +1230,35 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
         // Stage 4: update the maximum and rescale the accumulated history.
         // The old sums use the old row maximum. Express them relative to the
         // updated maximum before adding this tile's weights and weighted V.
+        //
+        // Per-row safe maximum. Every exponential of this tile (the history
+        // scale here and the score weights in Stage 5) subtracts
+        //   safe_row_max = (m == -inf) ? 0 : m,   m = updated row maximum,
+        // computed once per row. The recurrence needs exactly +0 for a -inf
+        // score and for the history scale while the old maximum is -inf; the
+        // safe maximum gives those zeros without a "== -inf" test per value:
+        //   * A -inf operand gives exp(-inf - safe_row_max) = exp(-inf) = +0
+        //     for every safe_row_max (finite, 0, or +inf: -inf - +inf = -inf).
+        //     __expf(-inf) is exactly +0 (ex2.approx maps -inf to +0).
+        //   * If m is not -inf, safe_row_max = m and every other operand gets
+        //     the ordinary exp(x - m).
+        //   * If m is -inf (fmaxf skips NaN, and the running maximum is never
+        //     NaN), the old maximum and every score of this tile in the row
+        //     are -inf or NaN. -inf is covered above; a NaN score gives
+        //     exp(NaN - 0) = NaN, just as exp(NaN - (-inf)) does.
         float history_scale[2];
+        float safe_row_max[2];
 #pragma unroll
         for (int row_slot = 0; row_slot < 2; ++row_slot) {
             const float updated_row_max = fmaxf(running_row_max[row_slot], tile_row_max[row_slot]);
-            history_scale[row_slot] =
-                running_row_max[row_slot] == -std::numeric_limits<float>::infinity()
-                    ? 0.0F
-                    : __expf(running_row_max[row_slot] - updated_row_max);
+            safe_row_max[row_slot] =
+                updated_row_max == -std::numeric_limits<float>::infinity() ? 0.0F : updated_row_max;
+            history_scale[row_slot] = __expf(running_row_max[row_slot] - safe_row_max[row_slot]);
             running_row_max[row_slot] = updated_row_max;
-            running_weight_sum[row_slot] *= history_scale[row_slot];
+            // A separately rounded product: the tile's weight sum is added
+            // after PV, not fused into this multiply.
+            running_weight_sum[row_slot] =
+                __fmul_rn(running_weight_sum[row_slot], history_scale[row_slot]);
         }
 #pragma unroll
         for (int output_column_tile = 0; output_column_tile < HeadDim / 8; ++output_column_tile) {
@@ -1143,9 +1273,9 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
 
         // Stage 5: accumulate the unnormalized weights and their PV product.
         // Here, weights are computed just before each 16-key PV chunk, rather
-        // than for all 64 keys before PV as in the cp.async path. Keep a separate
-        // -inf check for each score: another score can be NaN while fmaxf leaves
-        // the row maximum at -inf. Preserve the row-sum and MMA addition orders.
+        // than for all 64 keys before PV as in the cp.async path. Each weight
+        // is exp(score - safe_row_max); a -inf score gives exactly +0 (see
+        // Stage 4). Preserve the row-sum and MMA addition orders.
         // Reuse score_fragments for unnormalized weights, computed in FP32.
         // Sum the FP32 weights for the denominator; pack BF16 copies for PV.
         // Each lane first sums its columns; quad_sum below combines four lanes.
@@ -1154,6 +1284,7 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
         // Wait for V before loading its fragments for PV.
         mbarrier_wait_parity(&v_load_barriers[buffer_slot], barrier_phase);
         proxy_fence();
+        const uint32_t v_tile_address = shared_u32(shared_v_tile);
 #pragma unroll
         for (int key_chunk = 0; key_chunk < kBlockN / 16; ++key_chunk) {
 #pragma unroll
@@ -1163,13 +1294,19 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
                 for (int row_slot = 0; row_slot < 2; ++row_slot) {
                     float weight0 = score_fragments[score_column_tile].values[row_slot * 2];
                     float weight1 = score_fragments[score_column_tile].values[row_slot * 2 + 1];
-                    weight0 = weight0 == -std::numeric_limits<float>::infinity()
-                                  ? 0.0F
-                                  : __expf(weight0 - running_row_max[row_slot]);
-                    weight1 = weight1 == -std::numeric_limits<float>::infinity()
-                                  ? 0.0F
-                                  : __expf(weight1 - running_row_max[row_slot]);
-                    lane_tile_weight_sum[row_slot] += weight0 + weight1;
+                    weight0 = __expf(weight0 - safe_row_max[row_slot]);
+                    weight1 = __expf(weight1 - safe_row_max[row_slot]);
+                    // The lane's first weight pair of the row starts its sum
+                    // (resolved at compile time) instead of being added to 0:
+                    // weights are +0, positive, +inf, or NaN, never -0, so
+                    // 0 + x would return x unchanged.
+                    const bool is_first_weight_pair_of_lane_row =
+                        key_chunk == 0 && key_subtile == 0;
+                    if (is_first_weight_pair_of_lane_row) {
+                        lane_tile_weight_sum[row_slot] = weight0 + weight1;
+                    } else {
+                        lane_tile_weight_sum[row_slot] += weight0 + weight1;
+                    }
                     score_fragments[score_column_tile].values[row_slot * 2] = weight0;
                     score_fragments[score_column_tile].values[row_slot * 2 + 1] = weight1;
                 }
@@ -1187,17 +1324,26 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
             weight_fragment[3] = pack_bf16_pair(
                 score_fragments[key_chunk * 2 + 1].values[2],
                 score_fragments[key_chunk * 2 + 1].values[3]);
+            // One ldmatrix.x4.trans loads the V fragments of two adjacent
+            // 8-channel output tiles for these 16 keys (see v_lane_byte_offset).
+            // Each output accumulator still receives one MMA per 16-key chunk,
+            // in ascending key order.
 #pragma unroll
-            for (int output_column_tile = 0; output_column_tile < HeadDim / 8;
-                 ++output_column_tile) {
-                uint32_t v_fragment[2];
-                ldmatrix_b_keytrans_sw<HeadDim>(
-                    shared_v_tile,
-                    key_chunk * 16,
-                    output_column_tile * 8,
-                    lane_id,
-                    v_fragment);
-                mma_m16n8k16(output_accumulators[output_column_tile], weight_fragment, v_fragment);
+            for (int output_tile_pair = 0; output_tile_pair < HeadDim / 16; ++output_tile_pair) {
+                const uint32_t v_address = v_tile_address + v_lane_offsets[output_tile_pair]
+                                           + key_chunk * 32 * HeadDim;
+                uint32_t v_fragment_pair[4];
+                ldmatrix_x4_trans(v_address, v_fragment_pair);
+                const uint32_t even_tile_v_fragment[2] = {v_fragment_pair[0], v_fragment_pair[1]};
+                const uint32_t odd_tile_v_fragment[2] = {v_fragment_pair[2], v_fragment_pair[3]};
+                mma_m16n8k16(
+                    output_accumulators[output_tile_pair * 2],
+                    weight_fragment,
+                    even_tile_v_fragment);
+                mma_m16n8k16(
+                    output_accumulators[output_tile_pair * 2 + 1],
+                    weight_fragment,
+                    odd_tile_v_fragment);
             }
         }
 #pragma unroll
@@ -1215,8 +1361,74 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
     // C. Finish after every key tile has contributed to the running state.
     // Stage 6: normalize and store output, LSE, and optional shadow residual.
     // Use the same final-rounding residual as the cp.async epilogue.
+    // The output product o * (1 / l) and the residual subtraction are each
+    // written as one explicitly rounded operation, and the LSE uses
+    // log_sum_exp, so nvcc cannot fuse them differently (see
+    // scale_and_add_mask_bias).
     const int lane_row_group = lane_id >> 2;
     const int lane_in_row_group = lane_id & 3;
+
+    // Paired stores. A lane owns channels 2j and 2j + 1 of each 8-channel
+    // output tile (j = lane_in_row_group), and the index of channel 2j is
+    // even: the head offset and row stride are multiples of HeadDim, and the
+    // tile start is a multiple of 8. When out and shadow_residual (or
+    // nullptr) are 4-byte aligned, each channel pair is therefore one aligned
+    // 4-byte word: store it with one 32-bit store, the lower channel in bits
+    // 0-15. The values, conversions, and residuals are exactly those of the
+    // 2-byte path below, which handles any other alignment. The test gives
+    // the same answer in every thread.
+    const bool output_pairs_are_4_byte_aligned =
+        ((reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(shadow_residual))
+         & 3U)
+        == 0;
+    if (output_pairs_are_4_byte_aligned) {
+#pragma unroll
+        for (int row_slot = 0; row_slot < 2; ++row_slot) {
+            const int row = warp_query_start + lane_row_group + row_slot * 8;
+            if (!NoPartialTiles && row >= sequence) {
+                continue;
+            }
+            const float inverse_weight_sum =
+                running_weight_sum[row_slot] == 0.0F ? 0.0F : 1.0F / running_weight_sum[row_slot];
+#pragma unroll
+            for (int output_column_tile = 0; output_column_tile < HeadDim / 8;
+                 ++output_column_tile) {
+                const int output_channel = output_column_tile * 8 + lane_in_row_group * 2;
+                const float output_value_low = __fmul_rn(
+                    output_accumulators[output_column_tile].values[row_slot * 2],
+                    inverse_weight_sum);
+                const float output_value_high = __fmul_rn(
+                    output_accumulators[output_column_tile].values[row_slot * 2 + 1],
+                    inverse_weight_sum);
+                const __nv_bfloat16 output_bf16_low = __float2bfloat16_rn(output_value_low);
+                const __nv_bfloat16 output_bf16_high = __float2bfloat16_rn(output_value_high);
+                const int64_t output_index = output_head_offset
+                                             + static_cast<int64_t>(row) * heads * HeadDim
+                                             + output_channel;
+                *reinterpret_cast<uint32_t*>(out + output_index) =
+                    static_cast<uint32_t>(__bfloat16_as_ushort(output_bf16_low))
+                    | (static_cast<uint32_t>(__bfloat16_as_ushort(output_bf16_high)) << 16);
+                if (shadow_residual != nullptr) {
+                    // Save a BF16 approximation of the rounding residual. Backward
+                    // uses it to compute delta without another probability traversal.
+                    const __nv_bfloat16 residual_low = __float2bfloat16_rn(
+                        __fsub_rn(output_value_low, __bfloat162float(output_bf16_low)));
+                    const __nv_bfloat16 residual_high = __float2bfloat16_rn(
+                        __fsub_rn(output_value_high, __bfloat162float(output_bf16_high)));
+                    *reinterpret_cast<uint32_t*>(shadow_residual + output_index) =
+                        static_cast<uint32_t>(__bfloat16_as_ushort(residual_low))
+                        | (static_cast<uint32_t>(__bfloat16_as_ushort(residual_high)) << 16);
+                }
+            }
+            if (lane_in_row_group == 0) {
+                lse[head_row_offset + row] =
+                    log_sum_exp(running_row_max[row_slot], running_weight_sum[row_slot]);
+            }
+        }
+        return;
+    }
+
+    // 2-byte stores for output pointers that are not 4-byte aligned.
 #pragma unroll
     for (int row_slot = 0; row_slot < 2; ++row_slot) {
         const int row = warp_query_start + lane_row_group + row_slot * 8;
@@ -1231,9 +1443,9 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
             for (int pair_element = 0; pair_element < 2; ++pair_element) {
                 const int output_channel =
                     output_column_tile * 8 + lane_in_row_group * 2 + pair_element;
-                const float output_value =
-                    output_accumulators[output_column_tile].values[row_slot * 2 + pair_element]
-                    * inverse_weight_sum;
+                const float output_value = __fmul_rn(
+                    output_accumulators[output_column_tile].values[row_slot * 2 + pair_element],
+                    inverse_weight_sum);
                 const __nv_bfloat16 output_bf16 = __float2bfloat16_rn(output_value);
                 const int64_t output_index = output_head_offset
                                              + static_cast<int64_t>(row) * heads * HeadDim
@@ -1242,14 +1454,14 @@ __global__ __launch_bounds__(kThreads) void turbopairformer_triangle_forward_tma
                 if (shadow_residual != nullptr) {
                     // Save a BF16 approximation of the rounding residual. Backward
                     // uses it to compute delta without another probability traversal.
-                    shadow_residual[output_index] =
-                        __float2bfloat16_rn(output_value - __bfloat162float(output_bf16));
+                    shadow_residual[output_index] = __float2bfloat16_rn(
+                        __fsub_rn(output_value, __bfloat162float(output_bf16)));
                 }
             }
         }
         if (lane_in_row_group == 0) {
             lse[head_row_offset + row] =
-                running_row_max[row_slot] + __logf(running_weight_sum[row_slot]);
+                log_sum_exp(running_row_max[row_slot], running_weight_sum[row_slot]);
         }
     }
 #endif
@@ -1339,7 +1551,7 @@ CUtensorMap make_kv_tensor_map(
 }
 
 // Describe bias as [B * H, query, key]. Each load covers one query/key tile
-// and uses the 128-byte swizzle expected by ldmatrix_bias_x4.
+// and uses the 128-byte swizzle expected by bias_lane_byte_offset.
 // The caller checks the required 16-byte address and row-stride alignment.
 CUtensorMap make_bias_tensor_map(const torch::Tensor& bias, int sequence, int64_t planes) {
     CUtensorMap tensor_map;

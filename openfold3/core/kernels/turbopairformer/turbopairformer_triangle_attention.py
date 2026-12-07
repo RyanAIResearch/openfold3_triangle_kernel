@@ -7,9 +7,10 @@ tile is reconstructed once and reused for dQ, dK, dV, and dBias, with fixed
 reductions and no floating-point atomics. Sequence length, head count, and batch
 prefix are runtime dimensions; D is selected from the compiled Hopper
 specializations. By default, the forward saves an output rounding residual
-that backward uses to correct delta. It is bitwise reproducible against itself,
-but intentionally does not claim bitwise alignment with the stock PyTorch
-floating-point path.
+that backward uses to correct delta; calls whose backward can never read that
+residual skip storing it (see "Output rounding residual" below). It is bitwise
+reproducible against itself, but intentionally does not claim bitwise
+alignment with the stock PyTorch floating-point path.
 
 Contract: q is RAW (unscaled); the kernels apply 1/sqrt(D) internally.
 The public wrapper validates inputs, pads supported dimensions, calls
@@ -32,6 +33,7 @@ saved between forward and backward.
 
 from __future__ import annotations
 
+import types
 from typing import Any
 
 import torch
@@ -220,6 +222,144 @@ def _is_turbopairformer_supported_uncached(
     return True, "supported"
 
 
+# -----------------------------------------------------------------------------
+# Output rounding residual: which calls store it
+#
+# With OPENFOLD3_SR_SHADOW=1 (the default) the forward can also store a BF16
+# residual, BF16(fp32_output - float(bf16_output)), that backward adds to the
+# output when it forms delta. Backward is the only reader: the residual is the
+# eighth tensor saved for backward, and only
+# turbopairformer_triangle_delta_shadow_out reads it. The public wrapper
+# therefore picks one of three modes per call:
+#
+#   _RESIDUAL_COMPUTE                 store and save the residual (default).
+#   _RESIDUAL_UNUSED                  autograd records no backward node for
+#                                     this call, so no backward can run.
+#   _RESIDUAL_CHECKPOINT_PLACEHOLDER  first forward of a non-reentrant
+#                                     activation checkpoint: save a storage-free
+#                                     placeholder; the recomputation that
+#                                     precedes backward stores the real one.
+#
+# Skipping the store changes no output or LSE bit. Both extension entry points
+# run the same forward kernel; the residual pointer is a runtime argument that
+# only enables the residual store, and output and LSE go through the same
+# arithmetic and the same round-to-nearest BF16 conversion either way
+# (confirmed bitwise on H100, including NaN and infinity inputs).
+# -----------------------------------------------------------------------------
+_RESIDUAL_COMPUTE = "compute"
+_RESIDUAL_UNUSED = "unused"
+_RESIDUAL_CHECKPOINT_PLACEHOLDER = "checkpoint_placeholder"
+# One 0-d tensor per (device, dtype); every placeholder is a view of it.
+_RESIDUAL_PLACEHOLDER_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _autograd_will_record(*tensor_inputs: torch.Tensor) -> bool:
+    """Whether ``autograd.Function.apply`` will record a backward node.
+
+    This is apply's own test: it creates a node, and keeps the tensors that
+    forward saves, only when grad mode is on and at least one tensor input
+    requires grad. Otherwise the saved tensors are released when forward
+    returns and backward never runs, so a residual would never be read. This
+    covers the no-grad recycling passes, ``inference_mode``, frozen inputs, and
+    the first forward of a reentrant checkpoint, which runs under ``no_grad``
+    (its recomputation runs with grad enabled and stores the residual).
+    """
+    return torch.is_grad_enabled() and any(
+        tensor.requires_grad for tensor in tensor_inputs
+    )
+
+
+def _nested_function_code(function: Any, name: str) -> types.CodeType | None:
+    """Return the code object of the function ``name`` defined in ``function``."""
+    for constant in getattr(getattr(function, "__code__", None), "co_consts", ()):
+        if isinstance(constant, types.CodeType) and constant.co_name == name:
+            return constant
+    return None
+
+
+def _checkpoint_first_forward_pack_code() -> types.CodeType | None:
+    """Code of the pack hook that torch.utils.checkpoint uses in a first forward.
+
+    In torch 2.10 and 2.12, ``_checkpoint_hook.__init__`` defines ``pack_hook``.
+    It returns an empty ``_Holder`` and records only the tensor's shape, dtype
+    and device; the tensor itself is dropped. Recomputation packs with
+    ``_recomputation_hook``, a different code object, which keeps the tensor.
+    If torch's layout differs, this returns None, and then every call inside a
+    checkpoint stores its residual.
+    """
+    try:
+        from torch.utils import checkpoint as torch_checkpoint
+
+        return _nested_function_code(
+            torch_checkpoint._checkpoint_hook.__init__, "pack_hook"
+        )
+    except ImportError, AttributeError:
+        return None
+
+
+_CHECKPOINT_FIRST_FORWARD_PACK_CODE = _checkpoint_first_forward_pack_code()
+# Returns the innermost (pack_hook, unpack_hook) pair of the default
+# saved-tensors hook stack, or None when no hook is active.
+_TOP_SAVED_TENSORS_DEFAULT_HOOKS = getattr(
+    torch._C._autograd, "_top_saved_tensors_default_hooks", None
+)
+
+
+def _in_nonreentrant_checkpoint_first_forward() -> bool:
+    """Whether tensors saved now go to a non-reentrant checkpoint's first forward.
+
+    ``torch.utils.checkpoint(use_reentrant=False)`` runs the first forward
+    under a saved-tensors pack hook that keeps only metadata. When backward
+    first unpacks one of those saved tensors, torch reruns the checkpointed
+    function with grad enabled under a different pack hook, which keeps the
+    recomputed tensors by save order; backward then runs with the first
+    forward's ``ctx`` and the recomputed tensors. A residual stored in the
+    first forward is therefore never read: backward reads the one stored during
+    recomputation.
+
+    The check reads the hook that autograd's SavedVariable will apply to this
+    call's saved tensors (the top of the default hook stack, with
+    ``ignore_is_tracing=False``) and compares its pack function with torch's
+    first-forward pack hook by code object identity. Recomputation,
+    ``save_on_cpu`` and any other saved-tensors hook do not match, so they keep
+    the residual. The first forward of a reentrant checkpoint runs under
+    ``no_grad`` and is covered by ``_autograd_will_record`` instead.
+    """
+    if (
+        _CHECKPOINT_FIRST_FORWARD_PACK_CODE is None
+        or _TOP_SAVED_TENSORS_DEFAULT_HOOKS is None
+    ):
+        return False
+    top_hooks = _TOP_SAVED_TENSORS_DEFAULT_HOOKS(False)
+    if not top_hooks:
+        return False
+    # top_hooks is (pack_hook, unpack_hook); compare the pack hook's code.
+    return (
+        getattr(top_hooks[0], "__code__", None) is _CHECKPOINT_FIRST_FORWARD_PACK_CODE
+    )
+
+
+def _residual_placeholder(output: torch.Tensor) -> torch.Tensor:
+    """Storage-free stand-in for the residual in a checkpoint first forward.
+
+    The eighth saved slot must stay. Recomputation fills the first forward's
+    saved slots in save order, and the checkpoint checks that both passes
+    saved the same number of tensors and, by default, the same shape, dtype
+    and device for each; ``ctx.has_shadow``, set in the first forward, selects
+    the residual delta path in backward. The placeholder has the residual's
+    shape, dtype and device but is a zero-stride view of one cached 0-d tensor,
+    so it allocates nothing per call. It is not contiguous: if a wrong detection
+    ever let backward unpack it, turbopairformer_triangle_delta_shadow_out's
+    contiguity check would raise instead of returning wrong gradients.
+    """
+    key = (output.device, output.dtype)
+    scalar = _RESIDUAL_PLACEHOLDER_SCALARS.get(key)
+    if scalar is None:
+        scalar = torch.empty((), device=output.device, dtype=output.dtype)
+        _RESIDUAL_PLACEHOLDER_SCALARS[key] = scalar
+    return scalar.expand(output.shape)
+
+
 class _TurboPairFormerTriangleAttention(torch.autograd.Function):
     """Run the CUDA kernels and own the saved state for their backward pass.
 
@@ -227,11 +367,21 @@ class _TurboPairFormerTriangleAttention(torch.autograd.Function):
     of the two storage orders the kernels read; dQ/dK/dV come back in it.
     ``expanded_bias`` is detached; ``source_bias`` keeps the autograd edge and
     unexpanded bias shape, after any dtype conversion or sequence padding.
+    ``residual_mode`` is one of the ``_RESIDUAL_*`` modes above.
     """
 
     @staticmethod
     def forward(  # noqa: D102
-        ctx, q, k, v, mask, expanded_bias, source_bias, target_prefix, bias_prefix
+        ctx,
+        q,
+        k,
+        v,
+        mask,
+        expanded_bias,
+        source_bias,
+        target_prefix,
+        bias_prefix,
+        residual_mode=_RESIDUAL_COMPUTE,
     ):
         with torch.cuda.device(q.device):
             sequence = q.shape[-2]
@@ -245,12 +395,24 @@ class _TurboPairFormerTriangleAttention(torch.autograd.Function):
             logsumexp = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
             shadow_residual = None
             if turbopairformer_distributed_execution_flag("OPENFOLD3_SR_SHADOW"):
-                # Save the output's rounding residual in BF16. Backward uses
-                # it alongside output and d_output when calculating delta.
-                shadow_residual = torch.empty_like(output)
-                _forward_extension().turbopairformer_triangle_forward_shadow_out(
-                    q, k, v, mask, expanded_bias, output, logsumexp, shadow_residual
-                )
+                if residual_mode == _RESIDUAL_COMPUTE:
+                    # Save the output's rounding residual in BF16. Backward uses
+                    # it alongside output and d_output when calculating delta.
+                    shadow_residual = torch.empty_like(output)
+                    _forward_extension().turbopairformer_triangle_forward_shadow_out(
+                        q, k, v, mask, expanded_bias, output, logsumexp, shadow_residual
+                    )
+                else:
+                    # No backward reads this call's residual, so launch the
+                    # same kernel without the residual store. Output and LSE
+                    # bits are the same as with the store.
+                    _forward_extension().turbopairformer_triangle_forward_out(
+                        q, k, v, mask, expanded_bias, output, logsumexp
+                    )
+                    if residual_mode == _RESIDUAL_CHECKPOINT_PLACEHOLDER:
+                        # Hold the eighth saved slot for the residual that
+                        # checkpoint recomputation stores before backward.
+                        shadow_residual = _residual_placeholder(output)
             else:
                 _forward_extension().turbopairformer_triangle_forward_out(
                     q, k, v, mask, expanded_bias, output, logsumexp
@@ -264,6 +426,9 @@ class _TurboPairFormerTriangleAttention(torch.autograd.Function):
         ctx.has_shadow = shadow_residual is not None
         # The saved shadow fixes the delta path for this autograd context;
         # backward never rereads the environment to choose numerical behavior.
+        # A checkpoint placeholder keeps has_shadow True: non-reentrant
+        # checkpointing runs backward with this ctx and the recomputed saved
+        # tensors, whose eighth entry is the real residual.
         ctx.sequence = int(sequence)
         ctx.target_prefix = tuple(int(value) for value in target_prefix)
         ctx.bias_prefix = tuple(int(value) for value in bias_prefix)
@@ -317,7 +482,8 @@ class _TurboPairFormerTriangleAttention(torch.autograd.Function):
                 )
             if tuple(d_bias.shape) != ctx.bias_shape:
                 raise RuntimeError("fixed dBias reduction returned the wrong shape")
-        return d_q, d_k, d_v, None, None, d_bias, None, None
+        # The last None is for residual_mode (a str, which has no gradient).
+        return d_q, d_k, d_v, None, None, d_bias, None, None, None
 
 
 def _qkv_storage_order(tensor: torch.Tensor) -> str | None:
@@ -449,6 +615,17 @@ def turbopairformer_triangle_attention(
         .contiguous()
         .detach()
     )
+    # Store the output rounding residual only when a backward pass can read
+    # it (see "Output rounding residual" above). The choice is made here
+    # because autograd.Function.forward always runs with grad mode off; the
+    # tensors checked are the tensor arguments passed to apply below.
+    residual_mode = _RESIDUAL_COMPUTE
+    if not _autograd_will_record(
+        q_flat, k_flat, v_flat, mask_flat, bias_flat, pair_bias
+    ):
+        residual_mode = _RESIDUAL_UNUSED
+    elif _in_nonreentrant_checkpoint_first_forward():
+        residual_mode = _RESIDUAL_CHECKPOINT_PLACEHOLDER
     # 4. Run custom autograd, then crop padding and restore the batch prefix.
     flat_batch_output = _TurboPairFormerTriangleAttention.apply(
         q_flat,
@@ -459,6 +636,7 @@ def turbopairformer_triangle_attention(
         pair_bias,
         tuple(batch_prefix),
         tuple(pair_bias.shape[:-4]),
+        residual_mode,
     )
     if sequence_padding:
         flat_batch_output = flat_batch_output[:, :, :sequence, :, :]
