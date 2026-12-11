@@ -379,7 +379,7 @@ def _dummy_parameters(module):
     )
 
 
-def test_no_grad_preserves_legacy_requires_grad_save_state_rule():
+def test_save_state_skips_no_grad_and_nonreentrant_checkpoint_first_forward():
     module = _dummy_module()
     z = torch.empty((1, 3, 3, 32), dtype=torch.bfloat16)
     observed = []
@@ -389,14 +389,45 @@ def test_no_grad_preserves_legacy_requires_grad_save_state_rule():
         return (torch.empty_like(args[0]),)
 
     with patch.object(stable, "_trimul_fwd_v1", side_effect=fake_forward):
+        # Under grad enabled with trainable weights, save_state is True.
+        stable._run_supported_stable_trimul(module, z, None)
+        # Under no_grad, save_state is False even when weights require grad.
         with torch.no_grad():
             stable._run_supported_stable_trimul(module, z, None)
+        # Inside non-reentrant checkpoint first forward, save_state is False.
+        with patch.object(
+            stable, "_in_nonreentrant_checkpoint_first_forward", return_value=True
+        ):
+            stable._run_supported_stable_trimul(module, z, None)
+        # With frozen weights and non-grad input, save_state is False even with grad on.
         for parameter in _dummy_parameters(module):
             parameter.requires_grad_(False)
-        with torch.no_grad():
-            stable._run_supported_stable_trimul(module, z, None)
+        stable._run_supported_stable_trimul(module, z, None)
 
-    assert observed == [True, False]
+    assert observed == [True, False, False, False]
+
+
+def test_setup_context_uses_placeholders_only_in_checkpoint_first_forward():
+    inputs = _flat_inputs("cpu", n=3)
+    outputs = stable._trimul_fwd_v1_fake(*inputs, True, False)
+    ctx = _RecordingContext()
+    ctx.needs_input_grad = (True,) + (False,) * 13
+
+    with patch.object(
+        stable, "_in_nonreentrant_checkpoint_first_forward", return_value=True
+    ):
+        stable._trimul_fwd_v1_setup_context(ctx, (*inputs, True, False), outputs)
+
+    rows = 3 * 3
+    assert len(ctx.saved_tensors) == 21
+    # z_ln (2), xlnT (7), mean_out (10), rstd_out (11) match recomputation shapes.
+    assert tuple(ctx.saved_tensors[2].shape) == (rows, 32)
+    assert tuple(ctx.saved_tensors[7].shape) == (32, rows)
+    assert tuple(ctx.saved_tensors[10].shape) == (rows,)
+    assert tuple(ctx.saved_tensors[11].shape) == (rows,)
+    assert ctx.saved_tensors[2].stride() == (0, 0)
+    assert ctx.saved_tensors[7].stride() == (0, 0)
+    assert ctx.non_differentiable == outputs[1:]
 
 
 def test_private_forward_rejects_gradients_without_saved_state():
@@ -898,3 +929,48 @@ def test_hopper_dynamic_sequence_export_save_load_preserves_versioned_target(tmp
     expected = wrapper(z_dynamic, mask_dynamic)
     actual = loaded(z_dynamic, mask_dynamic)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(
+    not _is_supported_hopper(), reason="requires an NVIDIA H100 or H200"
+)
+@pytest.mark.parametrize("outgoing", (False, True))
+@pytest.mark.parametrize("use_reentrant", (False, True))
+def test_hopper_checkpoint_skips_first_forward_save_state_and_matches_dense(
+    outgoing,
+    use_reentrant,
+):
+    torch.manual_seed(5150 + int(outgoing) * 10 + int(use_reentrant))
+    dense_module = _live_module(128, outgoing)
+    ckpt_module = copy.deepcopy(dense_module)
+    z = torch.randn((1, 64, 64, 128), dtype=torch.bfloat16, device="cuda")
+    mask = torch.ones((1, 64, 64), dtype=torch.float32, device="cuda")
+    grad_out = torch.randn_like(z)
+
+    dense_receipt = _run_and_collect(
+        stable._run_supported_stable_trimul, dense_module, z, mask, grad_out
+    )
+
+    observed_save_state = []
+    real_fwd = stable._trimul_fwd_v1
+
+    def tracked_fwd(*args):
+        observed_save_state.append(args[-1])
+        return real_fwd(*args)
+
+    def checkpointed_runner(module, value, pair_mask):
+        from torch.utils.checkpoint import checkpoint
+
+        return checkpoint(
+            lambda inp: stable._run_supported_stable_trimul(module, inp, pair_mask),
+            value,
+            use_reentrant=use_reentrant,
+        )
+
+    with patch.object(stable, "_trimul_fwd_v1", side_effect=tracked_fwd):
+        ckpt_receipt = _run_and_collect(
+            checkpointed_runner, ckpt_module, z, mask, grad_out
+        )
+
+    assert observed_save_state == [False, True]
+    _assert_exact_receipts(dense_receipt, ckpt_receipt)

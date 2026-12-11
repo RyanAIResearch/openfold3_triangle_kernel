@@ -37,8 +37,10 @@
 // storage width and may be larger. Staging fills extra channels with zero.
 //
 // Reading guide:
-//   - turbopairformer_triangle_sr_backward_out validates the fused SR route;
-//     launch_sr schedules turbopairformer_sr_leaf_kernel and its reducers.
+//   - turbopairformer_triangle_sr_backward_compact_out (wave-local dQ
+//     partials) and turbopairformer_triangle_sr_backward_out (legacy global
+//     dQ partials) validate the fused SR route; launch_sr schedules
+//     turbopairformer_sr_leaf_kernel and its reducers.
 //   - turbopairformer_triangle_dq_dbias_out validates the split route;
 //     dispatch_sequence chooses the per-warp or warpgroup leaf kernel.
 //   - Each leaf kernel labels preparation, reconstruction, accumulation,
@@ -1170,15 +1172,16 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t addr, uint32_t (&frag
 // Head-dimension-specific choices in stage F of turbopairformer_sr_leaf_kernel.
 // Each choice has two forms that store the same bits and differ only in how
 // operands reach the arithmetic (stage F explains each one):
-//   - D16: bias values by ldmatrix.x4.trans instead of 16-bit shared loads.
+//   - D16 and D32: bias values by ldmatrix.x4.trans instead of 16-bit shared loads.
 //   - D16: the first slot's FP32 dS kept in registers for the dBias pair sum.
 //   - D16 and D32: the exponent input is selected instead of the exponential.
-// The first two keep more values live in registers. Under the kernel's
-// 128-register bound (two blocks per SM) they are used for D16 only, because
-// for D32 they would add register spills.
+// Keeping the first slot's FP32 dS in registers adds register spills for D32
+// under the kernel's 128-register bound (two blocks per SM), so it stays D16-only,
+// while ldmatrix.x4.trans bias loads stay within the two-block bound for both
+// D16 and D32.
 template <int HeadDim>
 __host__ __device__ constexpr bool sr_bias_by_ldmatrix() {
-  return HeadDim == 16;
+  return HeadDim == 16 || HeadDim == 32;
 }
 
 template <int HeadDim>
@@ -1191,7 +1194,7 @@ __host__ __device__ constexpr bool sr_select_exp_input() {
   return HeadDim == 16 || HeadDim == 32;
 }
 
-template <int HeadDim, bool TaskInGridZ, bool OuterEqSeq>
+template <int HeadDim, bool TaskInGridZ, bool OuterEqSeq, bool CompactPartials>
 __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
     const __grid_constant__ CUtensorMap q_map,
     const __grid_constant__ CUtensorMap k_map,
@@ -1218,6 +1221,7 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
     int query_rows,
     int query_capacity,
     int leaf_base,
+    int active_outer,
     int io_head_dim,
     QkvStrides qkv_strides,
     float attention_scale) {
@@ -1547,9 +1551,9 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
           shared_score_gradients + slot * kSrQueryTile * kSrDsStride;
       const float slot_valid_multiplier = slot_is_active(slot) ? 1.0F : 0.0F;
       const float* shared_slot_mask = shared_mask + slot * kSrKeyBlock;
-      // D16 reads its 16 BF16 bias values per slot with two ldmatrix.x4.trans
-      // instead of 16 16-bit shared loads. bias_pairs[column][half] packs
-      // bias[query][key] for key = warp_key_start + 8 * half + lane / 4 and
+      // D16 and D32 read their 16 BF16 bias values per slot with two
+      // ldmatrix.x4.trans instead of 16 16-bit shared loads. bias_pairs[column][half]
+      // packs bias[query][key] for key = warp_key_start + 8 * half + lane / 4 and
       // query = 8 * column + 2 * (lane % 4) + {0 (low half), 1 (high half)}:
       // the 8x8 block (queries 8 * column.., keys warp_key_start + 8 * half..)
       // of the [query, key] bias tile, transposed into the accumulator layout.
@@ -1855,15 +1859,39 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
             }
           }
         }
-        // Each key block owns one dQ-sized partial; within it an element
-        // uses dQ's own index (and therefore Q's storage order):
-        //   index = key_block * partial_stride + dQ index(plane, head, q, col)
-        // The reducer folds the partials elementwise in key-block order.
-        const int64_t partial_stride =
-            static_cast<int64_t>(total_planes) * heads * sequence * io_head_dim;
-        const int64_t idx_base = static_cast<int64_t>(key_block) * partial_stride
-                                 + slot_head_base(slot)
-                                 + (query_start + row_half * kQueryTile) * qkv_strides.row;
+        // Each key block owns one partial slice in Q's storage order.
+        // With CompactPartials, the buffer spans only the active wave:
+        //   head-major:     [key_blocks, active_batch, active_outer, heads, query_rows, D]
+        //   sequence-major: [key_blocks, active_batch, active_outer, query_rows, heads, D]
+        // Without CompactPartials (legacy), each key block owns a full dQ-sized slice.
+        // In both modes, the reducer folds each cell in ascending key_block order.
+        int64_t partial_stride;
+        int64_t partial_row_stride;
+        int64_t idx_base;
+        if constexpr (CompactPartials) {
+          const bool is_sequence_major = (heads > 1) && (qkv_strides.head == io_head_dim);
+          const int64_t partial_head_stride =
+              is_sequence_major ? static_cast<int64_t>(io_head_dim)
+                                : static_cast<int64_t>(query_rows) * io_head_dim;
+          partial_row_stride = is_sequence_major ? static_cast<int64_t>(heads) * io_head_dim
+                                                 : static_cast<int64_t>(io_head_dim);
+          const int64_t partial_plane_stride =
+              static_cast<int64_t>(heads) * query_rows * io_head_dim;
+          partial_stride =
+              static_cast<int64_t>(active_batch) * active_outer * partial_plane_stride;
+          const int local_outer = wave_leaf * kOuterLeaf + slot;
+          const int64_t partial_plane =
+              static_cast<int64_t>(local_batch) * active_outer + local_outer;
+          idx_base = static_cast<int64_t>(key_block) * partial_stride
+                     + partial_plane * partial_plane_stride + head * partial_head_stride
+                     + (query_start - query_base + row_half * kQueryTile) * partial_row_stride;
+        } else {
+          partial_stride =
+              static_cast<int64_t>(total_planes) * heads * sequence * io_head_dim;
+          partial_row_stride = qkv_strides.row;
+          idx_base = static_cast<int64_t>(key_block) * partial_stride + slot_head_base(slot)
+                     + (query_start + row_half * kQueryTile) * partial_row_stride;
+        }
 #pragma unroll
         for (int tile = 0; tile < HeadDim / 8; ++tile) {
 #pragma unroll
@@ -1873,7 +1901,7 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
             if (column >= io_head_dim) {
               continue;
             }
-            const int64_t index = idx_base + row * qkv_strides.row + column;
+            const int64_t index = idx_base + row * partial_row_stride + column;
             *reinterpret_cast<uint32_t*>(dq_partials + index) = pack_bf16_pair(
                 dq_accumulators[tile].values[half * 2],
                 dq_accumulators[tile].values[half * 2 + 1]);
@@ -1939,15 +1967,36 @@ __global__ __launch_bounds__(kThreadsWg, 2) void turbopairformer_sr_leaf_kernel(
 // per-kb loads coalesce to full lines and the eight per-element fadd
 // chains stay independent; per-element fold order (ascending kb) and
 // therefore the output bits match the scalar form exactly.
+// With CompactPartials, the kernel runs once per wave and writes directly
+// into this wave's disjoint slice of out_dq (preserving Q's storage order).
+template <bool CompactPartials>
 __global__ void turbopairformer_sr_dq_reduce_kernel(
     const __nv_bfloat16* __restrict__ dq_partials,
     __nv_bfloat16* __restrict__ out_dq,
     int64_t output_elements,
     int64_t partial_stride,
     int key_blocks,
-    float attention_scale) {
+    float attention_scale,
+    int outer_count,
+    int heads,
+    int sequence,
+    int io_head_dim,
+    int batch_base,
+    int active_batch,
+    int outer_base,
+    int active_outer,
+    int query_base,
+    int query_rows,
+    QkvStrides qkv_strides,
+    bool is_sequence_major) {
   const int64_t vectors = output_elements / 8;
   const int64_t grid_stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  const int64_t global_plane_stride = static_cast<int64_t>(heads) * sequence * io_head_dim;
+  const bool contiguous_wave =
+      CompactPartials && active_batch == 1 && query_base == 0 && query_rows == sequence;
+  const int64_t contiguous_base =
+      (static_cast<int64_t>(batch_base) * outer_count + outer_base) * global_plane_stride;
+  const int64_t vecs_per_row = io_head_dim / 8;
   for (int64_t vec = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; vec < vectors;
        vec += grid_stride) {
     const int64_t linear = vec * 8;
@@ -1977,7 +2026,36 @@ __global__ void turbopairformer_sr_dq_reduce_kernel(
     for (int element = 0; element < 8; ++element) {
       out_values[element] = __float2bfloat16_rn(root[element] * attention_scale);
     }
-    *reinterpret_cast<uint4*>(out_dq + linear) = packed;
+    int64_t output_linear;
+    if constexpr (!CompactPartials) {
+      output_linear = linear;
+    } else if (contiguous_wave) {
+      // Single-batch full-query wave: contiguous slice in both storage orders.
+      output_linear = contiguous_base + linear;
+    } else {
+      const int64_t elem_in_row = (vec % vecs_per_row) * 8;
+      int64_t rem = vec / vecs_per_row;
+      int head;
+      int q_local;
+      if (is_sequence_major) {
+        head = static_cast<int>(rem % heads);
+        rem /= heads;
+        q_local = static_cast<int>(rem % query_rows);
+        rem /= query_rows;
+      } else {
+        q_local = static_cast<int>(rem % query_rows);
+        rem /= query_rows;
+        head = static_cast<int>(rem % heads);
+        rem /= heads;
+      }
+      const int o_local = static_cast<int>(rem % active_outer);
+      const int b_local = static_cast<int>(rem / active_outer);
+      const int64_t global_plane =
+          static_cast<int64_t>(batch_base + b_local) * outer_count + (outer_base + o_local);
+      output_linear = global_plane * global_plane_stride + head * qkv_strides.head
+                      + static_cast<int64_t>(query_base + q_local) * qkv_strides.row + elem_in_row;
+    }
+    *reinterpret_cast<uint4*>(out_dq + output_linear) = packed;
   }
 }
 
@@ -2309,13 +2387,13 @@ auto select_dq_dbias_wg_launcher(bool task_in_grid_z, bool outer_eq) {
                   : &launch_dq_dbias_wg_kernel<HeadDim, false, false>;
 }
 
-template <int HeadDim, bool TaskInZ>
+template <int HeadDim, bool TaskInZ, bool CompactPartials>
 void set_sr_leaf_shared_memory(int kSharedBytesSr) {
   const cudaError_t status = cudaFuncSetAttribute(
-      turbopairformer_sr_leaf_kernel<HeadDim, TaskInZ, true>,
+      turbopairformer_sr_leaf_kernel<HeadDim, TaskInZ, true, CompactPartials>,
       cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytesSr);
   const cudaError_t status_g = cudaFuncSetAttribute(
-      turbopairformer_sr_leaf_kernel<HeadDim, TaskInZ, false>,
+      turbopairformer_sr_leaf_kernel<HeadDim, TaskInZ, false, CompactPartials>,
       cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytesSr);
   TORCH_CHECK(
       status == cudaSuccess && status_g == cudaSuccess,
@@ -2394,7 +2472,7 @@ CUtensorMap make_sr_tile_map(
   return tensor_map;
 }
 
-template <int HeadDim, bool TaskInZ, bool OuterEq>
+template <int HeadDim, bool TaskInZ, bool OuterEq, bool CompactPartials>
 void launch_sr_leaf_kernel(
     const CUtensorMap& q_map,
     const CUtensorMap& k_map,
@@ -2421,13 +2499,14 @@ void launch_sr_leaf_kernel(
     int query_rows,
     int query_span,
     int leaf_base,
+    int active_outer,
     int io_head_dim,
     QkvStrides qkv_strides,
     float attention_scale,
     dim3 grid,
     int kSharedBytesSr,
     cudaStream_t stream) {
-  turbopairformer_sr_leaf_kernel<HeadDim, TaskInZ, OuterEq>
+  turbopairformer_sr_leaf_kernel<HeadDim, TaskInZ, OuterEq, CompactPartials>
       <<<grid, kThreadsWg, kSharedBytesSr, stream>>>(
           q_map, k_map, v_map, d_output_map, logsumexp.data_ptr<float>(),
           delta.data_ptr<float>(), mask.data_ptr<float>(),
@@ -2438,18 +2517,18 @@ void launch_sr_leaf_kernel(
           reinterpret_cast<__nv_bfloat16*>(dq_partials.data_ptr()),
           reinterpret_cast<__nv_bfloat16*>(workspace.data_ptr()), sequence, outer_count,
           total_planes, heads, batch_base, active_batch, batch_chunk, query_base, query_rows,
-          query_span, leaf_base, io_head_dim, qkv_strides, attention_scale);
+          query_span, leaf_base, active_outer, io_head_dim, qkv_strides, attention_scale);
 }
 
-template <int HeadDim>
+template <int HeadDim, bool CompactPartials>
 auto select_sr_leaf_launcher(bool task_in_grid_z, bool outer_eq) {
   // Select a CPU launch helper; this does not launch the GPU.
   if (task_in_grid_z) {
-    return outer_eq ? &launch_sr_leaf_kernel<HeadDim, true, true>
-                    : &launch_sr_leaf_kernel<HeadDim, true, false>;
+    return outer_eq ? &launch_sr_leaf_kernel<HeadDim, true, true, CompactPartials>
+                    : &launch_sr_leaf_kernel<HeadDim, true, false, CompactPartials>;
   }
-  return outer_eq ? &launch_sr_leaf_kernel<HeadDim, false, true>
-                  : &launch_sr_leaf_kernel<HeadDim, false, false>;
+  return outer_eq ? &launch_sr_leaf_kernel<HeadDim, false, true, CompactPartials>
+                  : &launch_sr_leaf_kernel<HeadDim, false, false, CompactPartials>;
 }
 
 // Per-warp split launch: full-tile specialization or guarded query/key tails.
@@ -2684,8 +2763,9 @@ void launch_wg(
 }
 
 // Fused SR launch: full 64-key blocks and 32-query tiles. dQ partials are
-// indexed by key block; dK/dV continuation is needed only for multiple slabs.
-template <int HeadDim>
+// indexed by key block; with CompactPartials they are wave-local and reduced
+// inside each wave before reuse. dK/dV continuation is needed only for multiple slabs.
+template <int HeadDim, bool CompactPartials>
 void launch_sr(
     const torch::Tensor& q,
     const torch::Tensor& k,
@@ -2727,6 +2807,7 @@ void launch_sr(
   const bool outer_eq = outer_count == sequence;
   const int key_blocks = sequence / kSrKeyBlock;
   const int total_planes = batch * outer_count;
+  const bool is_sequence_major = (heads > 1) && (qkv_strides.head == io_head_dim);
   TORCH_CHECK(
       sequence % kSrKeyBlock == 0 && key_blocks <= kMaxGridYZ && query_span > 0
           && query_span % kSrQueryTile == 0 && resident_leaves > 0 && resident_leaves <= leaves
@@ -2738,10 +2819,22 @@ void launch_sr(
   required_workspace = checked_positive_product(required_workspace, sequence, "workspace");
   TORCH_CHECK(
       workspace.numel() >= required_workspace, "workspace is smaller than the query-slab plan");
-  int64_t required_partials = checked_positive_product(key_blocks, total_planes, "dq partials");
-  required_partials = checked_positive_product(required_partials, heads, "dq partials");
-  required_partials = checked_positive_product(required_partials, sequence, "dq partials");
-  required_partials = checked_positive_product(required_partials, io_head_dim, "dq partials");
+  int64_t required_partials;
+  if constexpr (CompactPartials) {
+    const int max_wave_outer = static_cast<int>(
+        std::min<int64_t>(outer_count, static_cast<int64_t>(resident_leaves) * kOuterLeaf));
+    const int max_query_rows = std::min(sequence, query_span);
+    required_partials = checked_positive_product(key_blocks, batch_chunk, "dq partials");
+    required_partials = checked_positive_product(required_partials, max_wave_outer, "dq partials");
+    required_partials = checked_positive_product(required_partials, heads, "dq partials");
+    required_partials = checked_positive_product(required_partials, max_query_rows, "dq partials");
+    required_partials = checked_positive_product(required_partials, io_head_dim, "dq partials");
+  } else {
+    required_partials = checked_positive_product(key_blocks, total_planes, "dq partials");
+    required_partials = checked_positive_product(required_partials, heads, "dq partials");
+    required_partials = checked_positive_product(required_partials, sequence, "dq partials");
+    required_partials = checked_positive_product(required_partials, io_head_dim, "dq partials");
+  }
   TORCH_CHECK(
       dq_partials.numel() >= required_partials, "dq_partials is smaller than the key-block plan");
   const int64_t required_continuation = query_span < sequence ? q.numel() : 0;
@@ -2749,8 +2842,8 @@ void launch_sr(
       dk_continuation.numel() >= required_continuation
           && dv_continuation.numel() >= required_continuation,
       "dK/dV continuation state is smaller than the query-stripe plan");
-  set_sr_leaf_shared_memory<HeadDim, true>(kSharedBytesSr);
-  set_sr_leaf_shared_memory<HeadDim, false>(kSharedBytesSr);
+  set_sr_leaf_shared_memory<HeadDim, true, CompactPartials>(kSharedBytesSr);
+  set_sr_leaf_shared_memory<HeadDim, false, CompactPartials>(kSharedBytesSr);
   // TMA maps for the leaf's tiles: 32-query steps of Q and dO, 64-key K/V
   // blocks. dO is always contiguous [B, O, N, H, D] (sequence-major).
   const int64_t planes = static_cast<int64_t>(total_planes);
@@ -2764,6 +2857,7 @@ void launch_sr(
   const CUtensorMap d_output_map = make_sr_tile_map<HeadDim>(
       d_output, io_head_dim, sequence, heads, planes, d_output_strides, kSrQueryTile);
   const int finalize_threads = 256;
+  constexpr int reduce_threads = 256;
   for (int batch_base = 0; batch_base < batch;) {
     const int active_batch = std::min(batch_chunk, batch - batch_base);
     for (int query_base = 0; query_base < sequence;) {
@@ -2780,6 +2874,9 @@ void launch_sr(
           "dBias slab finalizer exceeds the CUDA grid-x contract");
       for (int leaf_base = 0; leaf_base < leaves;) {
         const int wave_leaves = std::min(resident_leaves, leaves - leaf_base);
+        const int outer_base = leaf_base * kOuterLeaf;
+        const int active_outer = static_cast<int>(std::min<int64_t>(
+            static_cast<int64_t>(wave_leaves) * kOuterLeaf, outer_count - outer_base));
         const int64_t leaf_tasks = static_cast<int64_t>(active_batch) * wave_leaves;
         TORCH_CHECK(
             leaf_tasks > 0 && leaf_tasks <= kMaxGridX,
@@ -2793,13 +2890,14 @@ void launch_sr(
                 : dim3(
                       static_cast<unsigned int>(leaf_tasks), static_cast<unsigned int>(heads),
                       static_cast<unsigned int>(key_blocks));
-        const auto launch_leaf = select_sr_leaf_launcher<HeadDim>(task_in_grid_z, outer_eq);
+        const auto launch_leaf =
+            select_sr_leaf_launcher<HeadDim, CompactPartials>(task_in_grid_z, outer_eq);
         launch_leaf(
             q_map, k_map, v_map, d_output_map, logsumexp, delta, mask, bias, out_dk, out_dv,
-            dk_continuation,
-            dv_continuation, dq_partials, workspace, sequence, outer_count, total_planes, heads,
-            batch_base, active_batch, batch_chunk, query_base, query_rows, query_span, leaf_base,
-            io_head_dim, qkv_strides, attention_scale, grid, kSharedBytesSr, stream);
+            dk_continuation, dv_continuation, dq_partials, workspace, sequence, outer_count,
+            total_planes, heads, batch_base, active_batch, batch_chunk, query_base, query_rows,
+            query_span, leaf_base, active_outer, io_head_dim, qkv_strides, attention_scale, grid,
+            kSharedBytesSr, stream);
         TORCH_CHECK(cudaGetLastError() == cudaSuccess, "TurboPairFormer SR leaf launch failed");
         turbopairformer_dq_dbias_finalize_kernel<<<
             static_cast<unsigned int>(finalize_blocks), finalize_threads, 0, stream>>>(
@@ -2808,25 +2906,43 @@ void launch_sr(
             batch_chunk, query_base, query_rows, query_span, wave_leaves, leaf_base != 0);
         TORCH_CHECK(
             cudaGetLastError() == cudaSuccess, "TurboPairFormer SR finalizer launch failed");
+        if constexpr (CompactPartials) {
+          const int64_t wave_elements =
+              static_cast<int64_t>(active_batch) * active_outer * heads * query_rows * io_head_dim;
+          TORCH_CHECK(wave_elements % 8 == 0, "SR dQ reduce requires an 8-element-aligned wave");
+          const int64_t reduce_blocks_needed = positive_ceil_div(wave_elements / 8, reduce_threads);
+          const unsigned int reduce_blocks = static_cast<unsigned int>(
+              std::min<int64_t>(reduce_blocks_needed, kReductionGridBlocks));
+          turbopairformer_sr_dq_reduce_kernel<true><<<reduce_blocks, reduce_threads, 0, stream>>>(
+              reinterpret_cast<const __nv_bfloat16*>(dq_partials.data_ptr()),
+              reinterpret_cast<__nv_bfloat16*>(out_dq.data_ptr()), wave_elements, wave_elements,
+              key_blocks, attention_scale, outer_count, heads, sequence, io_head_dim, batch_base,
+              active_batch, outer_base, active_outer, query_base, query_rows, qkv_strides,
+              is_sequence_major);
+          TORCH_CHECK(
+              cudaGetLastError() == cudaSuccess, "TurboPairFormer SR dQ reduce launch failed");
+        }
         leaf_base += wave_leaves;
       }
       query_base += query_rows;
     }
     batch_base += active_batch;
   }
-  const int64_t output_elements = out_dq.numel();
-  TORCH_CHECK(output_elements % 8 == 0, "SR dQ reduce requires an 8-element-aligned output");
-  const int64_t partial_stride =
-      static_cast<int64_t>(total_planes) * heads * sequence * io_head_dim;
-  constexpr int reduce_threads = 256;
-  const int64_t reduce_blocks_needed = positive_ceil_div(output_elements / 8, reduce_threads);
-  const unsigned int reduce_blocks =
-      static_cast<unsigned int>(std::min<int64_t>(reduce_blocks_needed, kReductionGridBlocks));
-  turbopairformer_sr_dq_reduce_kernel<<<reduce_blocks, reduce_threads, 0, stream>>>(
-      reinterpret_cast<const __nv_bfloat16*>(dq_partials.data_ptr()),
-      reinterpret_cast<__nv_bfloat16*>(out_dq.data_ptr()), output_elements, partial_stride,
-      key_blocks, attention_scale);
-  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "TurboPairFormer SR dQ reduce launch failed");
+  if constexpr (!CompactPartials) {
+    const int64_t output_elements = out_dq.numel();
+    TORCH_CHECK(output_elements % 8 == 0, "SR dQ reduce requires an 8-element-aligned output");
+    const int64_t partial_stride =
+        static_cast<int64_t>(total_planes) * heads * sequence * io_head_dim;
+    const int64_t reduce_blocks_needed = positive_ceil_div(output_elements / 8, reduce_threads);
+    const unsigned int reduce_blocks =
+        static_cast<unsigned int>(std::min<int64_t>(reduce_blocks_needed, kReductionGridBlocks));
+    turbopairformer_sr_dq_reduce_kernel<false><<<reduce_blocks, reduce_threads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(dq_partials.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(out_dq.data_ptr()), output_elements, partial_stride,
+        key_blocks, attention_scale, outer_count, heads, sequence, io_head_dim, 0, batch, 0,
+        outer_count, 0, sequence, qkv_strides, is_sequence_major);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "TurboPairFormer SR dQ reduce launch failed");
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -2851,10 +2967,11 @@ QkvStrides sr_qkv_strides_of(const torch::Tensor& tensor, const char* name) {
   return QkvStrides{head_dim, heads * head_dim};
 }
 
-// Production SR entry point. The Python facade supplies padded tensors (Q/K/V
+// Shared SR entry point. The Python facade supplies padded tensors (Q/K/V
 // in either storage order), a bounded workspace plan, forward logsumexp, and
 // backward delta. dQ/dK/dV are written in Q's storage order.
-void turbopairformer_triangle_sr_backward_out(
+template <bool CompactPartials>
+void run_sr_backward_out(
     const torch::Tensor& q,
     const torch::Tensor& k,
     const torch::Tensor& v,
@@ -2888,8 +3005,9 @@ void turbopairformer_triangle_sr_backward_out(
       "SR backward serves D<=64 (D=128 keeps the two-pass path)");
   // Q, K, V and the three gradient outputs share one storage order, either
   // head-major or sequence-major (see QkvStrides). The TMA tile loads of
-  // Q, K, V, and dO need 16-byte-aligned base addresses; with D % 8 == 0
-  // every row, head, and plane stride is then a multiple of 16 bytes too.
+  // Q, K, V, and dO and the 16-byte vector accesses of out_dq/dq_partials
+  // need 16-byte-aligned base addresses; with D % 8 == 0 every row, head,
+  // and plane stride is then a multiple of 16 bytes too.
   const QkvStrides qkv_strides = sr_qkv_strides_of(q, "q");
   const auto check_q_like = [&](const torch::Tensor& tensor, const char* name) {
     TORCH_CHECK(
@@ -2911,8 +3029,9 @@ void turbopairformer_triangle_sr_backward_out(
   };
   TORCH_CHECK(
       is_16_byte_aligned(q) && is_16_byte_aligned(k) && is_16_byte_aligned(v)
-          && is_16_byte_aligned(d_output),
-      "SR backward Q/K/V/d_output storage must be 16-byte aligned");
+          && is_16_byte_aligned(d_output) && is_16_byte_aligned(out_dq)
+          && is_16_byte_aligned(dq_partials),
+      "SR backward Q/K/V/d_output/out_dq/dq_partials storage must be 16-byte aligned");
   TORCH_CHECK(
       d_output.is_cuda() && d_output.dtype() == torch::kBFloat16 && d_output.is_contiguous()
           && d_output.dim() == 5 && d_output.size(0) == q.size(0) && d_output.size(1) == q.size(1)
@@ -2957,25 +3076,77 @@ void turbopairformer_triangle_sr_backward_out(
   const int storage = head_dim <= 16 ? 16 : (head_dim <= 32 ? 32 : 64);
   switch (storage) {
   case 16:
-    launch_sr<16>(
+    launch_sr<16, CompactPartials>(
         q, k, v, d_output, logsumexp, delta, mask, bias, out_dq, out_dk, out_dv, out_dbias,
         workspace, dq_partials, dk_continuation, dv_continuation, sequence, outer_count, heads,
         batch, query_span, resident_leaves, batch_chunk, io_head_dim, qkv_strides, stream);
     break;
   case 32:
-    launch_sr<32>(
+    launch_sr<32, CompactPartials>(
         q, k, v, d_output, logsumexp, delta, mask, bias, out_dq, out_dk, out_dv, out_dbias,
         workspace, dq_partials, dk_continuation, dv_continuation, sequence, outer_count, heads,
         batch, query_span, resident_leaves, batch_chunk, io_head_dim, qkv_strides, stream);
     break;
   default:
-    launch_sr<64>(
+    launch_sr<64, CompactPartials>(
         q, k, v, d_output, logsumexp, delta, mask, bias, out_dq, out_dk, out_dv, out_dbias,
         workspace, dq_partials, dk_continuation, dv_continuation, sequence, outer_count, heads,
         batch, query_span, resident_leaves, batch_chunk, io_head_dim, qkv_strides, stream);
     break;
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "TurboPairFormer SR launch failed");
+}
+
+void turbopairformer_triangle_sr_backward_out(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& d_output,
+    const torch::Tensor& logsumexp,
+    const torch::Tensor& delta,
+    const torch::Tensor& mask,
+    const torch::Tensor& bias,
+    torch::Tensor& out_dq,
+    torch::Tensor& out_dk,
+    torch::Tensor& out_dv,
+    torch::Tensor& out_dbias,
+    torch::Tensor& workspace,
+    torch::Tensor& dq_partials,
+    torch::Tensor& dk_continuation,
+    torch::Tensor& dv_continuation,
+    int64_t query_span64,
+    int64_t resident_leaves64,
+    int64_t batch_chunk64) {
+  run_sr_backward_out<false>(
+      q, k, v, d_output, logsumexp, delta, mask, bias, out_dq, out_dk, out_dv, out_dbias, workspace,
+      dq_partials, dk_continuation, dv_continuation, query_span64, resident_leaves64,
+      batch_chunk64);
+}
+
+void turbopairformer_triangle_sr_backward_compact_out(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& d_output,
+    const torch::Tensor& logsumexp,
+    const torch::Tensor& delta,
+    const torch::Tensor& mask,
+    const torch::Tensor& bias,
+    torch::Tensor& out_dq,
+    torch::Tensor& out_dk,
+    torch::Tensor& out_dv,
+    torch::Tensor& out_dbias,
+    torch::Tensor& workspace,
+    torch::Tensor& dq_partials,
+    torch::Tensor& dk_continuation,
+    torch::Tensor& dv_continuation,
+    int64_t query_span64,
+    int64_t resident_leaves64,
+    int64_t batch_chunk64) {
+  run_sr_backward_out<true>(
+      q, k, v, d_output, logsumexp, delta, mask, bias, out_dq, out_dk, out_dv, out_dbias, workspace,
+      dq_partials, dk_continuation, dv_continuation, query_span64, resident_leaves64,
+      batch_chunk64);
 }
 
 template <int HeadDim>
@@ -3236,5 +3407,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
       "Fixed-order broadcast dBias reduction");
   module.def(
       "turbopairformer_triangle_sr_backward_out", &turbopairformer_triangle_sr_backward_out,
-      "TurboPairFormer single-reconstruction backward (dQ/dK/dV/dBias)");
+      "TurboPairFormer single-reconstruction backward (dQ/dK/dV/dBias, global dQ partials)");
+  module.def(
+      "turbopairformer_triangle_sr_backward_compact_out",
+      &turbopairformer_triangle_sr_backward_compact_out,
+      "TurboPairFormer single-reconstruction backward (dQ/dK/dV/dBias, wave-local dQ partials)");
 }

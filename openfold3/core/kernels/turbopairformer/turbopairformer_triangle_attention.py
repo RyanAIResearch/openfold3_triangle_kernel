@@ -293,7 +293,7 @@ def _checkpoint_first_forward_pack_code() -> types.CodeType | None:
         return _nested_function_code(
             torch_checkpoint._checkpoint_hook.__init__, "pack_hook"
         )
-    except ImportError, AttributeError:
+    except (ImportError, AttributeError):
         return None
 
 
@@ -491,15 +491,18 @@ def _qkv_storage_order(tensor: torch.Tensor) -> str | None:
 
     ``"head_major"`` is contiguous [B, O, H, N, D]. ``"sequence_major"`` is a
     contiguous [B, O, N, H, D] tensor viewed as [B, O, H, N, D], which is the
-    transposed projection output; it also needs the 16-byte-aligned base the
-    kernels' vector copies use. With H == 1 or N == 1 both orders describe
-    the same memory and the tensor reports ``"head_major"``. Returns ``None``
-    for any other strides, so the caller copies into the contiguous order.
+    transposed projection output. Both orders require the 16-byte-aligned base
+    address expected by TMA tile loads and vector copies. With H == 1 or N == 1
+    both orders describe the same memory and the tensor reports ``"head_major"``.
+    Returns ``None`` for any other strides or unaligned storage, so the caller
+    materializes a fresh aligned contiguous copy.
     """
 
+    if tensor.data_ptr() % 16 != 0:
+        return None
     if tensor.is_contiguous():
         return "head_major"
-    if tensor.transpose(-2, -3).is_contiguous() and tensor.data_ptr() % 16 == 0:
+    if tensor.transpose(-2, -3).is_contiguous():
         return "sequence_major"
     return None
 
@@ -596,9 +599,13 @@ def turbopairformer_triangle_attention(
     )
     storage_orders = {_qkv_storage_order(t) for t in (q_flat, k_flat, v_flat)}
     if len(storage_orders) != 1 or None in storage_orders:
-        # Mixed or unsupported strides: one copy into the contiguous order.
+        # Mixed, unsupported, or unaligned strides: materialize fresh aligned
+        # contiguous storage (contiguous() is a no-op on an unaligned view).
         q_flat, k_flat, v_flat = (
-            tensor.contiguous() for tensor in (q_flat, k_flat, v_flat)
+            tensor.clone(memory_format=torch.contiguous_format)
+            if tensor.is_contiguous() and tensor.data_ptr() % 16 != 0
+            else tensor.contiguous()
+            for tensor in (q_flat, k_flat, v_flat)
         )
     # Materialize the mask and bias over the flattened batch prefix.
     mask_flat = (

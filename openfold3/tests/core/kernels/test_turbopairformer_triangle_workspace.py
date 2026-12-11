@@ -7,6 +7,7 @@ from pathlib import Path
 
 from openfold3.core.kernels.turbopairformer.turbopairformer_triangle_dq_dbias import (
     outer_leaf_for,
+    sr_dq_partial_elements,
     sr_workspace_plan,
     workspace_elements,
     workspace_plan,
@@ -195,10 +196,25 @@ class TurboPairFormerTriangleWorkspaceTest(unittest.TestCase):
         self.assertIn("dv_continuation[index] =", source)
 
     def test_sr_plan_chooses_pareto_full_span_without_shape_lookup(self):
-        promoted = sr_workspace_plan(640, 4, 32, outer=640, batch=1)
-        self.assertEqual(promoted.query_span, 640)
+        # With compact wave-local dQ partials, N=640 D=32 selects the 2-wave
+        # budgeted full-span plan (~759 MiB total) instead of the 1-wave
+        # all-resident plan (1500 MiB total).
+        d32_plan = sr_workspace_plan(640, 4, 32, outer=640, batch=1)
+        self.assertEqual(d32_plan.query_span, 640)
+        self.assertEqual(d32_plan.query_stripes, 1)
+        self.assertEqual(d32_plan.leaf_waves, 2)
+        self.assertLessEqual(d32_plan.elements * 2, 256 * 1024 * 1024)
+        self.assertLessEqual(
+            sr_dq_partial_elements(640, 4, 32, outer=640, plan=d32_plan) * 2,
+            512 * 1024 * 1024,
+        )
+
+        # When continuation cost outweighs the extra all-resident wave memory
+        # (e.g. N=576 D=64), all-resident promotion still wins cleanly.
+        promoted = sr_workspace_plan(576, 4, 64, outer=576, batch=1)
+        self.assertEqual(promoted.query_span, 576)
         self.assertEqual(promoted.query_stripes, 1)
-        self.assertEqual(promoted.elements * 2, 500 * 1024 * 1024)
+        self.assertEqual(promoted.leaf_waves, 1)
 
         budgeted_full_span = sr_workspace_plan(640, 4, 16, outer=640, batch=1)
         self.assertEqual(budgeted_full_span.query_span, 640)
@@ -210,13 +226,116 @@ class TurboPairFormerTriangleWorkspaceTest(unittest.TestCase):
         )
 
         bounded = workspace_plan(640, 4, outer=640, batch=1)
-        bounded_total = bounded.elements * 2 + 2 * 640 * 4 * 640 * 16 * 4
+        bounded_total = (
+            bounded.elements * 2
+            + sr_dq_partial_elements(640, 4, 16, outer=640, plan=bounded) * 2
+            + 2 * 640 * 4 * 640 * 16 * 4
+        )
+        full_span_total = (
+            budgeted_full_span.elements * 2
+            + sr_dq_partial_elements(640, 4, 16, outer=640, plan=budgeted_full_span)
+            * 2
+        )
         self.assertEqual(bounded.query_span, 320)
-        self.assertLess(budgeted_full_span.elements * 2, bounded_total)
+        self.assertLess(full_span_total, bounded_total)
 
         forced = sr_workspace_plan(640, 4, 32, outer=640, batch=1, query_span=320)
         self.assertEqual(forced.query_span, 320)
         self.assertEqual(forced.query_stripes, 2)
+
+    def test_sr_compact_dq_partials_stay_bounded_across_long_n(self):
+        budget = 256 * 1024 * 1024
+        for batch, dim, cap_bytes in ((1, 32, 512 * 1024 * 1024), (4, 16, budget)):
+            for sequence in (384, 640, 768, 896, 1024, 1152, 1536, 2048):
+                with self.subTest(batch=batch, dim=dim, sequence=sequence):
+                    plan = sr_workspace_plan(
+                        sequence,
+                        4,
+                        dim,
+                        outer=sequence,
+                        batch=batch,
+                        workspace_budget_bytes=budget,
+                    )
+                    compact_bytes = (
+                        sr_dq_partial_elements(
+                            sequence, 4, dim, outer=sequence, plan=plan
+                        )
+                        * 2
+                    )
+                    global_bytes = (
+                        (sequence // 64) * batch * sequence * 4 * sequence * dim * 2
+                    )
+                    self.assertLessEqual(compact_bytes, cap_bytes)
+                    self.assertLessEqual(compact_bytes, global_bytes)
+                    if sequence >= 640:
+                        self.assertLess(compact_bytes, global_bytes)
+
+    def test_sr_compact_wave_partitions_cover_both_layouts_disjointly(self):
+        batch, outer, heads, sequence, dim = 3, 11, 4, 128, 16
+        # Force simultaneous batch_chunks > 1, query_stripes > 1, and leaf_waves > 1
+        # with a non-multiple-of-4 outer tail (outer=11 -> 3 leaves, tail outer=3).
+        plan = sr_workspace_plan(
+            sequence,
+            heads,
+            dim,
+            outer=outer,
+            batch=batch,
+            workspace_budget_bytes=2 * heads * 64 * sequence * 2,
+            query_span=64,
+            batch_chunk=2,
+        )
+        self.assertGreater(plan.batch_chunks, 1)
+        self.assertGreater(plan.query_stripes, 1)
+        self.assertGreater(plan.leaf_waves, 1)
+
+        total_elements = batch * outer * heads * sequence * dim
+        global_plane_stride = heads * sequence * dim
+        vecs_per_row = dim // 8
+        for is_sequence_major in (False, True):
+            head_stride = dim if is_sequence_major else sequence * dim
+            row_stride = heads * dim if is_sequence_major else dim
+            visited: set[int] = set()
+            for batch_base in range(0, batch, plan.batch_chunk):
+                active_batch = min(plan.batch_chunk, batch - batch_base)
+                for query_base in range(0, sequence, plan.query_span):
+                    query_rows = min(plan.query_span, sequence - query_base)
+                    for leaf_base in range(0, plan.leaves, plan.resident_leaves):
+                        wave_leaves = min(
+                            plan.resident_leaves, plan.leaves - leaf_base
+                        )
+                        outer_base = leaf_base * 4
+                        active_outer = min(wave_leaves * 4, outer - outer_base)
+                        wave_elements = (
+                            active_batch * active_outer * heads * query_rows * dim
+                        )
+                        for vec in range(wave_elements // 8):
+                            elem_in_row = (vec % vecs_per_row) * 8
+                            rem = vec // vecs_per_row
+                            if is_sequence_major:
+                                head = rem % heads
+                                rem //= heads
+                                q_local = rem % query_rows
+                                rem //= query_rows
+                            else:
+                                q_local = rem % query_rows
+                                rem //= query_rows
+                                head = rem % heads
+                                rem //= heads
+                            o_local = rem % active_outer
+                            b_local = rem // active_outer
+                            global_plane = (batch_base + b_local) * outer + (
+                                outer_base + o_local
+                            )
+                            out_linear = (
+                                global_plane * global_plane_stride
+                                + head * head_stride
+                                + (query_base + q_local) * row_stride
+                                + elem_in_row
+                            )
+                            self.assertNotIn(out_linear, visited)
+                            visited.add(out_linear)
+            self.assertEqual(len(visited), total_elements // 8)
+            self.assertEqual(visited, set(range(0, total_elements, 8)))
 
     def test_sr_long_n_full_span_dominates_query_stripe_continuation(self):
         budget = 256 * 1024 * 1024

@@ -106,6 +106,7 @@ EXTENSION_SPECS = {
             "turbopairformer_triangle_dq_dbias_out",
             "turbopairformer_reduce_broadcast_dbias_out",
             "turbopairformer_triangle_sr_backward_out",
+            "turbopairformer_triangle_sr_backward_compact_out",
         ],
     },
     "turbopairformer_trimul": {

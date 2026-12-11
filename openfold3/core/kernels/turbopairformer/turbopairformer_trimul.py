@@ -40,7 +40,10 @@ Its backward remains an opaque custom op; higher-order differentiation is not
 part of the production contract.
 """
 
-from typing import NamedTuple
+from __future__ import annotations
+
+import types
+from typing import Any, NamedTuple
 
 import torch
 
@@ -49,6 +52,66 @@ _ext = None
 _WGRAD_K_CHUNK = 16384
 _WGRAD_PARTIAL_CAP_BYTES = 48 * 1024 * 1024
 _WGRAD_FP32_BYTES = 4
+_TRIMUL_PLACEHOLDER_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _nested_function_code(function: Any, name: str) -> types.CodeType | None:
+    """Return the code object of the function ``name`` defined in ``function``."""
+    for constant in getattr(getattr(function, "__code__", None), "co_consts", ()):
+        if isinstance(constant, types.CodeType) and constant.co_name == name:
+            return constant
+    return None
+
+
+def _checkpoint_first_forward_pack_code() -> types.CodeType | None:
+    """Code of torch.utils.checkpoint's non-reentrant first-forward pack hook."""
+    try:
+        from torch.utils import checkpoint as torch_checkpoint
+
+        return _nested_function_code(
+            torch_checkpoint._checkpoint_hook.__init__, "pack_hook"
+        )
+    except (ImportError, AttributeError):
+        return None
+
+
+_CHECKPOINT_FIRST_FORWARD_PACK_CODE = _checkpoint_first_forward_pack_code()
+_TOP_SAVED_TENSORS_DEFAULT_HOOKS = getattr(
+    torch._C._autograd, "_top_saved_tensors_default_hooks", None
+)
+
+
+def _in_nonreentrant_checkpoint_first_forward() -> bool:
+    """Whether tensors saved now go to a non-reentrant checkpoint's first forward.
+
+    During the first forward of ``torch.utils.checkpoint(use_reentrant=False)``,
+    PyTorch's pack hook discards saved tensor storage and retains only shape,
+    dtype, and device metadata; recomputation runs under a different pack hook
+    and materializes the real saved tensors before backward runs.
+    """
+    if (
+        _CHECKPOINT_FIRST_FORWARD_PACK_CODE is None
+        or _TOP_SAVED_TENSORS_DEFAULT_HOOKS is None
+    ):
+        return False
+    top_hooks = _TOP_SAVED_TENSORS_DEFAULT_HOOKS(False)
+    if not top_hooks:
+        return False
+    return (
+        getattr(top_hooks[0], "__code__", None) is _CHECKPOINT_FIRST_FORWARD_PACK_CODE
+    )
+
+
+def _trimul_placeholder(
+    reference: torch.Tensor, shape: tuple[int, ...]
+) -> torch.Tensor:
+    """Storage-free zero-stride placeholder for checkpoint first-forward slots."""
+    key = (reference.device, reference.dtype)
+    scalar = _TRIMUL_PLACEHOLDER_SCALARS.get(key)
+    if scalar is None:
+        scalar = torch.empty((), device=reference.device, dtype=reference.dtype)
+        _TRIMUL_PLACEHOLDER_SCALARS[key] = scalar
+    return scalar.expand(shape)
 
 
 class _WgradWave(NamedTuple):
@@ -336,10 +399,12 @@ def _trimul_backward_combined_impl(
         hidden,
         5 * hidden,
     )
+    del grad_output_rows
     # 2. Output projection and output LN backward. w_z is [C, H]; xlnT
     # is [H, rows]. The transposes below are views, not materialized copies.
     d_xln = (d_raw @ w_z.to(torch.bfloat16)).contiguous()
     d_wz = torch.mm(d_raw.t(), xlnT.t(), out_dtype=torch.float32)
+    del d_raw
     # Restore channel-major d_x for the pair products; fold LN parameter grads.
     d_x, d_gout, d_bout = ext.transpose_ln_bwd(
         x.view(batch * hidden, pair_elements),
@@ -351,6 +416,7 @@ def _trimul_backward_combined_impl(
         mean_out,
         rstd_out,
     )
+    del d_xln
     # 3. Differentiate a @ b.T (outgoing) or a.T @ b (incoming).
     a_matrices = a.view(batch * hidden, sequence, sequence)
     b_matrices = b.view(batch * hidden, sequence, sequence)
@@ -360,6 +426,7 @@ def _trimul_backward_combined_impl(
     else:
         d_a = torch.bmm(b_matrices, d_x.transpose(1, 2))
         d_b = torch.bmm(a_matrices, d_x)
+    del d_x
     # 4. Recompute the branch projections and differentiate their gates/mask.
     # Fill d_proj5's first four H-channel slots, preserving its output-gate slot.
     ext.trimul_gate_split_bwd(
@@ -377,18 +444,22 @@ def _trimul_backward_combined_impl(
         channels,
         hidden,
     )
+    del d_a, d_b
     # 5. Backpropagate all five input projections, then input LN.
     # Concatenate weights in the same order as d_proj5. Only d_w5 uses the
     # bounded partial-wave plan; d_wz above remains one FP32-output GEMM.
     w5 = torch.cat([w_ap, w_ag, w_bp, w_bg, w_g], 0).to(torch.bfloat16)
     d_zln = (d_proj5 @ w5).contiguous()
+    del w5
     d_w5 = _trimul_wgrad_fixed(ext, d_proj5, z_ln)
+    del d_proj5
     d_z = ext.ln_bwd_dx(
         z_bf.view(rows, channels), d_zln, rows, channels, 1, g_in, mean_in, rstd_in
     )
     d_gin, d_bin = ext.ln_bwd_dgb(
         z_bf.view(rows, channels), d_zln, rows, channels, 1, channels, mean_in, rstd_in
     )
+    del d_zln
     return (d_z.view(orig_shape).to(z_dtype), d_w5, d_wz, d_gin, d_bin, d_gout, d_bout)
 
 
@@ -686,25 +757,44 @@ def _trimul_fwd_v1_setup_context(ctx, inputs, output):
         outgoing,
         _save_state,
     ) = inputs
-    if not _save_state and any(ctx.needs_input_grad):
-        raise RuntimeError(
-            "TurboPairFormer TriMul requires save_state=True when gradients are enabled"
-        )
     (out, z_ln, gate, a, b, x, xlnT, mean_in, rstd_in, mean_out, rstd_out) = output
+    saved_z_ln = z_ln
+    saved_xlnT = xlnT
+    saved_mean_out = mean_out
+    saved_rstd_out = rstd_out
+    if not _save_state and any(ctx.needs_input_grad):
+        if (
+            not torch.compiler.is_compiling()
+            and _in_nonreentrant_checkpoint_first_forward()
+        ):
+            # In a non-reentrant activation checkpoint's first forward, pack_hook
+            # discards tensor storage and records only metadata; recomputation
+            # runs with save_state=True and fills these slots with real tensors.
+            batch, sequence, _, channels = z_bf.shape
+            hidden = w_ap.shape[0]
+            rows = batch * sequence * sequence
+            saved_z_ln = _trimul_placeholder(z_bf, (rows, channels))
+            saved_xlnT = _trimul_placeholder(z_bf, (hidden, rows))
+            saved_mean_out = _trimul_placeholder(g_out, (rows,))
+            saved_rstd_out = _trimul_placeholder(g_out, (rows,))
+        else:
+            raise RuntimeError(
+                "TurboPairFormer TriMul requires save_state=True when gradients are enabled"
+            )
     # Keep the exact shared 21-tensor order used by the implementation helpers.
     ctx.save_for_backward(
         z_bf,
         mask_f,
-        z_ln,
+        saved_z_ln,
         gate,
         a,
         b,
         x,
-        xlnT,
+        saved_xlnT,
         mean_in,
         rstd_in,
-        mean_out,
-        rstd_out,
+        saved_mean_out,
+        saved_rstd_out,
         w_ap,
         w_ag,
         w_bp,
@@ -923,8 +1013,15 @@ def _run_supported_stable_trimul(module, z, mask):
         module.layer_norm_out.weight.float(),
         module.layer_norm_out.bias.float(),
     )
-    # Save backward state whenever a prepared input requires gradients.
-    save_state = any(tensor.requires_grad for tensor in tensor_inputs)
+    # Save backward state only when autograd will record a backward pass and
+    # this is not a non-reentrant activation checkpoint's first forward.
+    grad_will_record = torch.is_grad_enabled() and any(
+        tensor.requires_grad for tensor in tensor_inputs
+    )
+    save_state = grad_will_record and (
+        torch.compiler.is_compiling()
+        or not _in_nonreentrant_checkpoint_first_forward()
+    )
     output, *_ = _trimul_fwd_v1(*tensor_inputs, module._outgoing, save_state)
     return output.view(orig_shape).to(z.dtype)
 

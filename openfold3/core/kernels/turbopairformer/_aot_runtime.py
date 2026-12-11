@@ -95,6 +95,8 @@ _PRODUCTION_MODULE_CONTRACT: dict[str, tuple[str, tuple[str, ...]]] = {
             "turbopairformer_reduce_broadcast_dbias_out",
             # Reconstruct probabilities once for all four gradients.
             "turbopairformer_triangle_sr_backward_out",
+            # Wave-local compact dQ partials for bounded SR backward memory.
+            "turbopairformer_triangle_sr_backward_compact_out",
         ),
     ),
     "turbopairformer_trimul": (

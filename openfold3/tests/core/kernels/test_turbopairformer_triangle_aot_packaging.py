@@ -84,6 +84,7 @@ class TurboPairFormerTriangleAOTPackagingTest(unittest.TestCase):
         self.assertIn('"turbopairformer_triangle_delta_shadow_out"', text)
         self.assertIn('"turbopairformer_triangle_dkdv_delta_true_out"', text)
         self.assertIn('"turbopairformer_triangle_sr_backward_out"', text)
+        self.assertIn('"turbopairformer_triangle_sr_backward_compact_out"', text)
         for symbol in (
             "trimul_in_fwd",
             "trimul_out_fwd",

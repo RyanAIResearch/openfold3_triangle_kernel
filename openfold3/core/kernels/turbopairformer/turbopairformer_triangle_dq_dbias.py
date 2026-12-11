@@ -486,10 +486,13 @@ def turbopairformer_triangle_sr_backward(
     dS; the public facade computes delta using the forward rounding residual
     by default. Requires ``sequence % 64 == 0``, ``D <= 64``, and ``D % 8 == 0``.
 
-    The dBias budget does not cover BF16 dQ partials or FP32 dK/dV continuation
-    storage. :func:`sr_workspace_plan` accounts for the continuation cost when
-    comparing alternative dBias plans; dQ partials have the same size for all
-    of them. CUDA folds those partials in ascending key-block order.
+    The dBias budget covers the BF16 dBias workspace. SR backward allocates
+    wave-local BF16 dQ partials sized for one active wave (reduced into ``dQ``
+    at the end of each wave before reuse) and FP32 dK/dV continuation storage
+    only when query striping is used. :func:`sr_workspace_plan` accounts for
+    dBias workspace, compact dQ partials, and continuation storage together
+    when comparing alternative plans. CUDA folds each cell's dQ partials in
+    ascending key-block order.
     """
 
     # 1. Check the SR tile constraints and choose a dBias workspace plan.
@@ -510,13 +513,13 @@ def turbopairformer_triangle_sr_backward(
         query_span=query_span,
         batch_chunk=batch_chunk,
     )
-    # 2. Allocate the reusable dBias slab and one dQ partial per key block.
-    # Each key block's partial is a dQ-sized slice that the kernel indexes
-    # exactly like dQ, so it follows Q's storage order too.
+    # 2. Allocate the reusable dBias slab and wave-local BF16 dQ partials.
+    # Each key block owns one wave-sized slice in Q's storage order; the
+    # reducer folds the wave's partials into out_dq before the next wave reuses
+    # the buffer, keeping partial memory O(1) in sequence length.
     workspace = torch.empty(plan.elements, device=q.device, dtype=torch.bfloat16)
-    key_blocks = sequence // 64
     dq_partials = torch.empty(
-        (key_blocks, batch * outer, heads, sequence, head_dim),
+        sr_dq_partial_elements(sequence, heads, head_dim, outer=outer, plan=plan),
         device=q.device,
         dtype=torch.bfloat16,
     )
@@ -542,7 +545,7 @@ def turbopairformer_triangle_sr_backward(
         dtype=torch.float32,
     )
     with torch.cuda.device(q.device), torch.no_grad():
-        load_extension().turbopairformer_triangle_sr_backward_out(
+        load_extension().turbopairformer_triangle_sr_backward_compact_out(
             q,
             k,
             v,
@@ -566,6 +569,26 @@ def turbopairformer_triangle_sr_backward(
     return out_dq, out_dk, out_dv, out_dbias
 
 
+def sr_dq_partial_elements(
+    sequence: int,
+    heads: int,
+    dim: int,
+    *,
+    outer: int,
+    plan: WorkspacePlan,
+) -> int:
+    """Return the BF16 element count for one wave of compact SR dQ partials."""
+
+    if sequence <= 0 or sequence % 64 != 0 or heads <= 0 or dim <= 0 or outer <= 0:
+        raise ValueError(
+            "sequence (multiple of 64), outer, heads, and dim must be positive"
+        )
+    key_blocks = sequence // 64
+    active_outer = min(outer, plan.resident_leaves * _OUTER_LEAF)
+    active_query = min(sequence, plan.query_span)
+    return key_blocks * plan.batch_chunk * active_outer * heads * active_query * dim
+
+
 def sr_workspace_plan(
     sequence: int,
     heads: int,
@@ -577,23 +600,25 @@ def sr_workspace_plan(
     query_span: int | None = None,
     batch_chunk: int | None = None,
 ) -> WorkspacePlan:
-    """Choose an SR dBias plan while accounting for dK/dV continuation storage.
+    """Choose an SR dBias plan accounting for wave-local dQ partials and continuation.
 
     ``workspace_budget_bytes`` is the preferred BF16 dBias-slab size.
     Automatic SR planning compares the generic slab against two alternatives
     that span all queries: leaf waves planned with the requested budget, and
     all leaves resident at once. These forced full-query shapes may exceed
     the dBias budget, but are eligible only if they need no more launch pairs
-    and no more slab-plus-continuation bytes than the generic plan.
+    and no more total scratch bytes (dBias slab + compact dQ partials + dK/dV
+    continuation) than the generic plan.
 
-    Eligible plans minimize launch pairs first, then slab-plus-continuation
-    bytes. The BF16 dQ partials are identical in size for all plans and do not
-    enter this comparison. Explicit query spans or batch chunks bypass the
-    comparison and are honored for diagnostics and controlled experiments.
+    Eligible plans minimize launch pairs first, then total scratch bytes.
+    Explicit query spans or batch chunks bypass the comparison and are honored
+    for diagnostics and controlled experiments.
     """
 
     if dim <= 0:
         raise ValueError("dim must be positive")
+    if sequence <= 0 or sequence % 64 != 0:
+        raise ValueError("SR backward requires sequence % 64 == 0")
     if outer is None:
         outer = sequence
     # Start with the generic dBias plan; explicit capacities stop here.
@@ -609,12 +634,21 @@ def sr_workspace_plan(
     if query_span is not None or batch_chunk is not None:
         return slab_plan
 
-    continuation_bytes = (
-        2 * batch * outer * heads * sequence * dim * 4
-        if slab_plan.query_stripes > 1
-        else 0
-    )
-    slab_total_bytes = slab_plan.elements * 2 + continuation_bytes
+    def total_scratch_bytes(candidate_plan: WorkspacePlan) -> int:
+        continuation_bytes = (
+            2 * batch * outer * heads * sequence * dim * 4
+            if candidate_plan.query_stripes > 1
+            else 0
+        )
+        partial_bytes = (
+            sr_dq_partial_elements(
+                sequence, heads, dim, outer=outer, plan=candidate_plan
+            )
+            * 2
+        )
+        return candidate_plan.elements * 2 + partial_bytes + continuation_bytes
+
+    slab_total_bytes = total_scratch_bytes(slab_plan)
     candidates = [(slab_plan, slab_total_bytes)]
 
     # Spanning all queries removes the two Q-shaped FP32 continuation tensors.
@@ -628,7 +662,7 @@ def sr_workspace_plan(
         workspace_budget_bytes=workspace_budget_bytes,
         query_span=sequence,
     )
-    full_query_total_bytes = full_query_plan.elements * 2
+    full_query_total_bytes = total_scratch_bytes(full_query_plan)
     if (
         full_query_plan.launch_pairs <= slab_plan.launch_pairs
         and full_query_total_bytes <= slab_total_bytes
@@ -636,7 +670,7 @@ def sr_workspace_plan(
         candidates.append((full_query_plan, full_query_total_bytes))
 
     # Also try keeping every leaf and batch item resident, accepting it only
-    # when the original slab-plus-continuation footprint and launch count allow.
+    # when the total scratch footprint and launch count improve on the slab plan.
     all_resident_workspace_bytes = (
         batch * slab_plan.leaves * heads * sequence * sequence * 2
     )
@@ -651,7 +685,7 @@ def sr_workspace_plan(
         query_span=sequence,
         batch_chunk=batch,
     )
-    all_resident_total_bytes = all_resident_plan.elements * 2
+    all_resident_total_bytes = total_scratch_bytes(all_resident_plan)
     if (
         all_resident_plan.launch_pairs <= slab_plan.launch_pairs
         and all_resident_total_bytes <= slab_total_bytes
@@ -676,6 +710,7 @@ __all__ = [
     "turbopairformer_reduce_broadcast_dbias",
     "source_sha256",
     "WorkspacePlan",
+    "sr_dq_partial_elements",
     "sr_workspace_plan",
     "workspace_elements",
     "workspace_plan",

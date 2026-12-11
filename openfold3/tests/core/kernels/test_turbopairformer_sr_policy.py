@@ -143,7 +143,7 @@ def hopper_source_routes(monkeypatch):
     extension = dq.load_extension()
     calls = {"python_sr": 0, "native_sr": 0}
     python_sr = dq.turbopairformer_triangle_sr_backward
-    native_sr = extension.turbopairformer_triangle_sr_backward_out
+    native_sr = extension.turbopairformer_triangle_sr_backward_compact_out
 
     def counted_python(*args, **kwargs):
         calls["python_sr"] += 1
@@ -155,7 +155,7 @@ def hopper_source_routes(monkeypatch):
 
     monkeypatch.setattr(dq, "turbopairformer_triangle_sr_backward", counted_python)
     monkeypatch.setattr(
-        extension, "turbopairformer_triangle_sr_backward_out", counted_native
+        extension, "turbopairformer_triangle_sr_backward_compact_out", counted_native
     )
     monkeypatch.setattr(extension, "turbopairformer_triangle_dq_dbias_out", _forbidden)
     yield calls

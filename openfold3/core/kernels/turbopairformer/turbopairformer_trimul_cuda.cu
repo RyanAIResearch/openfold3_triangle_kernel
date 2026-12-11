@@ -811,7 +811,7 @@ __global__ void __launch_bounds__(256, 2) trimul_in_fwd_kernel(
       const float sum = row_sum_eight_lanes(group_sums);
       const float sq = row_sum_eight_lanes(group_square_sums);
       const float mean = __fmul_rn(sum, inverse_channels);
-      const float variance = __fmaf_rn(sq, inverse_channels, -__fmul_rn(mean, mean));
+      const float variance = fmaxf(__fmaf_rn(sq, inverse_channels, -__fmul_rn(mean, mean)), 0.0f);
       const float rstd = rsqrtf(__fadd_rn(variance, 1e-5f));
       if (column_lane == 0 && live) {
         save_mean[row] = mean;
@@ -1349,7 +1349,7 @@ __global__ void __launch_bounds__(256, 2) trimul_out_fwd_kernel(
       sum += __shfl_xor_sync(FULL, sum, 1);
       sq += __shfl_xor_sync(FULL, sq, 1);
       float mean = sum * inverse_hidden_channels;
-      float rstd = rsqrtf(sq * inverse_hidden_channels - mean * mean + 1e-5f);
+      float rstd = rsqrtf(fmaxf(sq * inverse_hidden_channels - mean * mean + 1e-5f, 1e-5f));
       if (training && hpar == 0 && row < rows) {
         save_mean[row] = mean;
         save_rstd[row] = rstd;
