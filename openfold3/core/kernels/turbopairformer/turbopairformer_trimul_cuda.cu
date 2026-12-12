@@ -793,13 +793,13 @@ __global__ void __launch_bounds__(256, 2) trimul_in_fwd_kernel(
       // Every rounding step of the statistics and the normalization is written
       // with an explicit intrinsic, so the compiler cannot fuse a multiply into
       // a later add differently in different unrolled rows or template
-      // instances. The steps are the ones the previous build executed:
+      // instances:
       //   group square sum = fma(v3,v3, fma(v2,v2, fma(v0,v0, v1*v1))),
-      //   mean = sum/C and mean^2 rounded, variance = fma(sq, 1/C, -mean^2),
+      //   mean = sum/C and mean^2 rounded, raw_variance = fma(sq, 1/C, -mean^2),
+      //   variance = max(raw_variance, 0) (preserving NaN propagation while
+      //   clamping finite negative cancellation on near-constant rows to 0),
       //   centered = (v - mean) * rstd, output = fma(centered, gamma, beta).
-      // The previous build fused sum/C into the centering subtraction for a few
-      // unrolled rows; for C = 32, 64, 128, 1/C is a power of two, so sum/C is
-      // exact and both forms give identical bits.
+      // For C = 32, 64, 128, 1/C is an exact power of two, so sum/C is exact.
       float group_sums[4], group_square_sums[4];
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
@@ -811,7 +811,8 @@ __global__ void __launch_bounds__(256, 2) trimul_in_fwd_kernel(
       const float sum = row_sum_eight_lanes(group_sums);
       const float sq = row_sum_eight_lanes(group_square_sums);
       const float mean = __fmul_rn(sum, inverse_channels);
-      const float variance = fmaxf(__fmaf_rn(sq, inverse_channels, -__fmul_rn(mean, mean)), 0.0f);
+      const float raw_variance = __fmaf_rn(sq, inverse_channels, -__fmul_rn(mean, mean));
+      const float variance = raw_variance < 0.0f ? 0.0f : raw_variance;
       const float rstd = rsqrtf(__fadd_rn(variance, 1e-5f));
       if (column_lane == 0 && live) {
         save_mean[row] = mean;

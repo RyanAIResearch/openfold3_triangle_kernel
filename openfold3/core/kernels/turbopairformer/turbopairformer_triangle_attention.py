@@ -33,11 +33,14 @@ saved between forward and backward.
 
 from __future__ import annotations
 
-import types
 from typing import Any
 
 import torch
 
+from openfold3.core.kernels.turbopairformer._checkpoint_state import (
+    checkpoint_placeholder,
+    in_nonreentrant_checkpoint_first_forward,
+)
 from openfold3.core.utils.distributed_contract import (
     turbopairformer_distributed_execution_flag,
     validate_turbopairformer_attention_policy,
@@ -249,8 +252,6 @@ def _is_turbopairformer_supported_uncached(
 _RESIDUAL_COMPUTE = "compute"
 _RESIDUAL_UNUSED = "unused"
 _RESIDUAL_CHECKPOINT_PLACEHOLDER = "checkpoint_placeholder"
-# One 0-d tensor per (device, dtype); every placeholder is a view of it.
-_RESIDUAL_PLACEHOLDER_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
 
 def _autograd_will_record(*tensor_inputs: torch.Tensor) -> bool:
@@ -269,95 +270,14 @@ def _autograd_will_record(*tensor_inputs: torch.Tensor) -> bool:
     )
 
 
-def _nested_function_code(function: Any, name: str) -> types.CodeType | None:
-    """Return the code object of the function ``name`` defined in ``function``."""
-    for constant in getattr(getattr(function, "__code__", None), "co_consts", ()):
-        if isinstance(constant, types.CodeType) and constant.co_name == name:
-            return constant
-    return None
-
-
-def _checkpoint_first_forward_pack_code() -> types.CodeType | None:
-    """Code of the pack hook that torch.utils.checkpoint uses in a first forward.
-
-    In torch 2.10 and 2.12, ``_checkpoint_hook.__init__`` defines ``pack_hook``.
-    It returns an empty ``_Holder`` and records only the tensor's shape, dtype
-    and device; the tensor itself is dropped. Recomputation packs with
-    ``_recomputation_hook``, a different code object, which keeps the tensor.
-    If torch's layout differs, this returns None, and then every call inside a
-    checkpoint stores its residual.
-    """
-    try:
-        from torch.utils import checkpoint as torch_checkpoint
-
-        return _nested_function_code(
-            torch_checkpoint._checkpoint_hook.__init__, "pack_hook"
-        )
-    except (ImportError, AttributeError):
-        return None
-
-
-_CHECKPOINT_FIRST_FORWARD_PACK_CODE = _checkpoint_first_forward_pack_code()
-# Returns the innermost (pack_hook, unpack_hook) pair of the default
-# saved-tensors hook stack, or None when no hook is active.
-_TOP_SAVED_TENSORS_DEFAULT_HOOKS = getattr(
-    torch._C._autograd, "_top_saved_tensors_default_hooks", None
-)
-
-
 def _in_nonreentrant_checkpoint_first_forward() -> bool:
-    """Whether tensors saved now go to a non-reentrant checkpoint's first forward.
-
-    ``torch.utils.checkpoint(use_reentrant=False)`` runs the first forward
-    under a saved-tensors pack hook that keeps only metadata. When backward
-    first unpacks one of those saved tensors, torch reruns the checkpointed
-    function with grad enabled under a different pack hook, which keeps the
-    recomputed tensors by save order; backward then runs with the first
-    forward's ``ctx`` and the recomputed tensors. A residual stored in the
-    first forward is therefore never read: backward reads the one stored during
-    recomputation.
-
-    The check reads the hook that autograd's SavedVariable will apply to this
-    call's saved tensors (the top of the default hook stack, with
-    ``ignore_is_tracing=False``) and compares its pack function with torch's
-    first-forward pack hook by code object identity. Recomputation,
-    ``save_on_cpu`` and any other saved-tensors hook do not match, so they keep
-    the residual. The first forward of a reentrant checkpoint runs under
-    ``no_grad`` and is covered by ``_autograd_will_record`` instead.
-    """
-    if (
-        _CHECKPOINT_FIRST_FORWARD_PACK_CODE is None
-        or _TOP_SAVED_TENSORS_DEFAULT_HOOKS is None
-    ):
-        return False
-    top_hooks = _TOP_SAVED_TENSORS_DEFAULT_HOOKS(False)
-    if not top_hooks:
-        return False
-    # top_hooks is (pack_hook, unpack_hook); compare the pack hook's code.
-    return (
-        getattr(top_hooks[0], "__code__", None) is _CHECKPOINT_FIRST_FORWARD_PACK_CODE
-    )
+    """Whether tensors saved now go to a non-reentrant checkpoint's first forward."""
+    return in_nonreentrant_checkpoint_first_forward(allow_dispatch_modes=True)
 
 
 def _residual_placeholder(output: torch.Tensor) -> torch.Tensor:
-    """Storage-free stand-in for the residual in a checkpoint first forward.
-
-    The eighth saved slot must stay. Recomputation fills the first forward's
-    saved slots in save order, and the checkpoint checks that both passes
-    saved the same number of tensors and, by default, the same shape, dtype
-    and device for each; ``ctx.has_shadow``, set in the first forward, selects
-    the residual delta path in backward. The placeholder has the residual's
-    shape, dtype and device but is a zero-stride view of one cached 0-d tensor,
-    so it allocates nothing per call. It is not contiguous: if a wrong detection
-    ever let backward unpack it, turbopairformer_triangle_delta_shadow_out's
-    contiguity check would raise instead of returning wrong gradients.
-    """
-    key = (output.device, output.dtype)
-    scalar = _RESIDUAL_PLACEHOLDER_SCALARS.get(key)
-    if scalar is None:
-        scalar = torch.empty((), device=output.device, dtype=output.dtype)
-        _RESIDUAL_PLACEHOLDER_SCALARS[key] = scalar
-    return scalar.expand(output.shape)
+    """Storage-free stand-in for the residual in a checkpoint first forward."""
+    return checkpoint_placeholder(output, tuple(output.shape))
 
 
 class _TurboPairFormerTriangleAttention(torch.autograd.Function):

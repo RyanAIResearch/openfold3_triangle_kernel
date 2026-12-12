@@ -1541,10 +1541,22 @@ CUtensorMap make_kv_tensor_map(
     const CUtensorMapSwizzle swizzle =
         head_dim == 16 ? CU_TENSOR_MAP_SWIZZLE_32B
                        : (head_dim == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B);
+    // In sequence-major [B, O, N, H, D], sibling heads run concurrently on
+    // grid.y and share contiguous 128B/256B rows (e.g., 64B per head for D=32).
+    // Promoting narrow TMA sector fills to 128B coalesces sibling-head DRAM
+    // fetches up to sequence <= 1152 without increasing L2 eviction on bias
+    // at larger sequence lengths.
+    const bool sequence_major = (heads > 1) && (strides.head == head_dim);
+    const CUtensorMapL2promotion l2_promotion =
+        (sequence_major && sequence <= 1152
+         && head_dim * static_cast<int>(sizeof(__nv_bfloat16)) < 128
+         && strides.row * static_cast<int64_t>(sizeof(__nv_bfloat16)) >= 128)
+            ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B
+            : CU_TENSOR_MAP_L2_PROMOTION_NONE;
     const CUresult result = tensor_map_encode_fn()(
         &tensor_map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, source.data_ptr(), global_dim,
         global_stride, box_dim, element_stride, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle,
-        CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        l2_promotion, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     TORCH_CHECK(
         result == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", static_cast<int>(result));
     return tensor_map;

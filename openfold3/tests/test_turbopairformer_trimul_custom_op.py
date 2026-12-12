@@ -931,6 +931,7 @@ def test_hopper_dynamic_sequence_export_save_load_preserves_versioned_target(tmp
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     not _is_supported_hopper(), reason="requires an NVIDIA H100 or H200"
 )
@@ -974,3 +975,101 @@ def test_hopper_checkpoint_skips_first_forward_save_state_and_matches_dense(
 
     assert observed_save_state == [False, True]
     _assert_exact_receipts(dense_receipt, ckpt_receipt)
+
+
+def test_selective_checkpoint_dispatch_mode_keeps_save_state_true():
+    from torch.utils.checkpoint import (
+        CheckpointPolicy,
+        checkpoint,
+        create_selective_checkpoint_contexts,
+    )
+
+    module = _dummy_module()
+    z = torch.ones((1, 3, 3, 32), dtype=torch.bfloat16, requires_grad=True)
+    observed = []
+
+    def fake_forward(*args):
+        observed.append(args[-1])
+        out = args[0] * 2
+        zeros_2d = torch.zeros((9, 32), dtype=torch.bfloat16)
+        zeros_1d = torch.zeros((9,), dtype=torch.float32)
+        return (
+            out,
+            zeros_2d,
+            zeros_2d,
+            torch.zeros((32, 9), dtype=torch.bfloat16),
+            torch.zeros((32, 9), dtype=torch.bfloat16),
+            torch.zeros((32, 9), dtype=torch.bfloat16),
+            torch.zeros((32, 9), dtype=torch.bfloat16),
+            zeros_1d,
+            zeros_1d,
+            zeros_1d,
+            zeros_1d,
+        )
+
+    def policy_fn(ctx, func, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE
+
+    with patch.object(stable, "_trimul_fwd_v1", side_effect=fake_forward):
+        out = checkpoint(
+            lambda inp: stable._run_supported_stable_trimul(module, inp, None),
+            z,
+            use_reentrant=False,
+            context_fn=lambda: create_selective_checkpoint_contexts(policy_fn),
+        )
+    assert out.shape == z.shape
+    assert observed == [True]
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not _is_supported_hopper(), reason="requires an NVIDIA H100 or H200"
+)
+def test_hopper_selective_checkpoint_must_save_policy_matches_dense():
+    from torch.utils.checkpoint import (
+        CheckpointPolicy,
+        checkpoint,
+        create_selective_checkpoint_contexts,
+    )
+
+    torch.manual_seed(5250)
+    dense_module = _live_module(128, True)
+    sac_module = copy.deepcopy(dense_module)
+    z = torch.randn((1, 64, 64, 128), dtype=torch.bfloat16, device="cuda")
+    mask = torch.ones((1, 64, 64), dtype=torch.float32, device="cuda")
+    grad_out = torch.randn_like(z)
+
+    dense_receipt = _run_and_collect(
+        stable._run_supported_stable_trimul, dense_module, z, mask, grad_out
+    )
+
+    def policy_fn(ctx, func, *args, **kwargs):
+        if func is torch.ops.openfold3_turbopairformer._trimul_fwd_v1.default:
+            return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.PREFER_RECOMPUTE
+
+    def sac_runner(module, value, pair_mask):
+        return checkpoint(
+            lambda inp: stable._run_supported_stable_trimul(module, inp, pair_mask),
+            value,
+            use_reentrant=False,
+            context_fn=lambda: create_selective_checkpoint_contexts(policy_fn),
+        )
+
+    sac_receipt = _run_and_collect(sac_runner, sac_module, z, mask, grad_out)
+    _assert_exact_receipts(dense_receipt, sac_receipt)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not _is_supported_hopper(), reason="requires an NVIDIA H100 or H200"
+)
+def test_hopper_trimul_nan_input_propagates_nan():
+    torch.manual_seed(5350)
+    module = _live_module(128, True)
+    z = torch.randn((1, 64, 64, 128), dtype=torch.bfloat16, device="cuda")
+    z[0, 0, 0, 0] = float("nan")
+    mask = torch.ones((1, 64, 64), dtype=torch.float32, device="cuda")
+    with torch.no_grad():
+        out = stable._run_supported_stable_trimul(module, z, mask)
+    assert torch.isnan(out).any().item()

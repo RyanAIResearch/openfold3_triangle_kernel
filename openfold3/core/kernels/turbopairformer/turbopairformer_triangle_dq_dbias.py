@@ -57,7 +57,8 @@ class WorkspacePlan:
     query_stripes: int
     leaf_waves: int
     batch_chunks: int
-    # Each pair is one leaf-kernel launch followed by its dBias finalizer.
+    # Each wave launches the leaf kernel, its dBias finalizer, and (in SR
+    # backward) the wave-local dQ partial reducer.
     launch_pairs: int
     # BF16 element count, followed by the requested planning policy.
     elements: int
@@ -514,9 +515,11 @@ def turbopairformer_triangle_sr_backward(
         batch_chunk=batch_chunk,
     )
     # 2. Allocate the reusable dBias slab and wave-local BF16 dQ partials.
-    # Each key block owns one wave-sized slice in Q's storage order; the
-    # reducer folds the wave's partials into out_dq before the next wave reuses
-    # the buffer, keeping partial memory O(1) in sequence length.
+    # Each key block owns one wave-sized slice in Q's storage order
+    # (``(D / 16)`` times the BF16 dBias slab); the reducer folds the wave's
+    # partials into out_dq before the next wave reuses the buffer, bounding
+    # partial memory by ``(D / 16) * workspace_budget_bytes`` whenever the
+    # budget covers at least one minimum wave.
     workspace = torch.empty(plan.elements, device=q.device, dtype=torch.bfloat16)
     dq_partials = torch.empty(
         sr_dq_partial_elements(sequence, heads, head_dim, outer=outer, plan=plan),
@@ -545,7 +548,7 @@ def turbopairformer_triangle_sr_backward(
         dtype=torch.float32,
     )
     with torch.cuda.device(q.device), torch.no_grad():
-        load_extension().turbopairformer_triangle_sr_backward_compact_out(
+        load_extension().turbopairformer_triangle_sr_backward_out(
             q,
             k,
             v,

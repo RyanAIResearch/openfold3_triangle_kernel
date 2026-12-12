@@ -106,7 +106,6 @@ EXTENSION_SPECS = {
             "turbopairformer_triangle_dq_dbias_out",
             "turbopairformer_reduce_broadcast_dbias_out",
             "turbopairformer_triangle_sr_backward_out",
-            "turbopairformer_triangle_sr_backward_compact_out",
         ],
     },
     "turbopairformer_trimul": {
@@ -188,6 +187,7 @@ def _source_paths() -> list[Path]:
             "turbopairformer_trimul_cuda.py",
             "turbopairformer_attention_fp32.py",
             "turbopairformer_trimul_fp32.py",
+            "_checkpoint_state.py",
             "_aot_runtime.py",
         )
     )

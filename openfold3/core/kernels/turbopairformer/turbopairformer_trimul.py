@@ -42,76 +42,38 @@ part of the production contract.
 
 from __future__ import annotations
 
-import types
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import torch
+
+from openfold3.core.kernels.turbopairformer._checkpoint_state import (
+    checkpoint_placeholder,
+    in_nonreentrant_checkpoint_first_forward,
+)
 
 _ext = None
 
 _WGRAD_K_CHUNK = 16384
 _WGRAD_PARTIAL_CAP_BYTES = 48 * 1024 * 1024
 _WGRAD_FP32_BYTES = 4
-_TRIMUL_PLACEHOLDER_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-
-
-def _nested_function_code(function: Any, name: str) -> types.CodeType | None:
-    """Return the code object of the function ``name`` defined in ``function``."""
-    for constant in getattr(getattr(function, "__code__", None), "co_consts", ()):
-        if isinstance(constant, types.CodeType) and constant.co_name == name:
-            return constant
-    return None
-
-
-def _checkpoint_first_forward_pack_code() -> types.CodeType | None:
-    """Code of torch.utils.checkpoint's non-reentrant first-forward pack hook."""
-    try:
-        from torch.utils import checkpoint as torch_checkpoint
-
-        return _nested_function_code(
-            torch_checkpoint._checkpoint_hook.__init__, "pack_hook"
-        )
-    except (ImportError, AttributeError):
-        return None
-
-
-_CHECKPOINT_FIRST_FORWARD_PACK_CODE = _checkpoint_first_forward_pack_code()
-_TOP_SAVED_TENSORS_DEFAULT_HOOKS = getattr(
-    torch._C._autograd, "_top_saved_tensors_default_hooks", None
-)
 
 
 def _in_nonreentrant_checkpoint_first_forward() -> bool:
     """Whether tensors saved now go to a non-reentrant checkpoint's first forward.
 
-    During the first forward of ``torch.utils.checkpoint(use_reentrant=False)``,
-    PyTorch's pack hook discards saved tensor storage and retains only shape,
-    dtype, and device metadata; recomputation runs under a different pack hook
-    and materializes the real saved tensors before backward runs.
+    Disables the first-forward shortcut whenever a ``TorchDispatchMode`` (such
+    as Selective Activation Checkpointing's ``_CachingTorchDispatchMode``) is
+    active on the dispatch stack, so SAC policies that cache ``_trimul_fwd_v1``
+    always receive materialized backward state.
     """
-    if (
-        _CHECKPOINT_FIRST_FORWARD_PACK_CODE is None
-        or _TOP_SAVED_TENSORS_DEFAULT_HOOKS is None
-    ):
-        return False
-    top_hooks = _TOP_SAVED_TENSORS_DEFAULT_HOOKS(False)
-    if not top_hooks:
-        return False
-    return (
-        getattr(top_hooks[0], "__code__", None) is _CHECKPOINT_FIRST_FORWARD_PACK_CODE
-    )
+    return in_nonreentrant_checkpoint_first_forward(allow_dispatch_modes=False)
 
 
 def _trimul_placeholder(
     reference: torch.Tensor, shape: tuple[int, ...]
 ) -> torch.Tensor:
     """Storage-free zero-stride placeholder for checkpoint first-forward slots."""
-    key = (reference.device, reference.dtype)
-    scalar = _TRIMUL_PLACEHOLDER_SCALARS.get(key)
-    if scalar is None:
-        scalar = torch.empty((), device=reference.device, dtype=reference.dtype)
-        _TRIMUL_PLACEHOLDER_SCALARS[key] = scalar
-    return scalar.expand(shape)
+    return checkpoint_placeholder(reference, shape)
 
 
 class _WgradWave(NamedTuple):
@@ -779,7 +741,8 @@ def _trimul_fwd_v1_setup_context(ctx, inputs, output):
             saved_rstd_out = _trimul_placeholder(g_out, (rows,))
         else:
             raise RuntimeError(
-                "TurboPairFormer TriMul requires save_state=True when gradients are enabled"
+                "TurboPairFormer TriMul requires save_state=True when "
+                "gradients are enabled"
             )
     # Keep the exact shared 21-tensor order used by the implementation helpers.
     ctx.save_for_backward(

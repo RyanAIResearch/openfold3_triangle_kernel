@@ -143,7 +143,7 @@ def hopper_source_routes(monkeypatch):
     extension = dq.load_extension()
     calls = {"python_sr": 0, "native_sr": 0}
     python_sr = dq.turbopairformer_triangle_sr_backward
-    native_sr = extension.turbopairformer_triangle_sr_backward_compact_out
+    native_sr = extension.turbopairformer_triangle_sr_backward_out
 
     def counted_python(*args, **kwargs):
         calls["python_sr"] += 1
@@ -155,7 +155,7 @@ def hopper_source_routes(monkeypatch):
 
     monkeypatch.setattr(dq, "turbopairformer_triangle_sr_backward", counted_python)
     monkeypatch.setattr(
-        extension, "turbopairformer_triangle_sr_backward_compact_out", counted_native
+        extension, "turbopairformer_triangle_sr_backward_out", counted_native
     )
     monkeypatch.setattr(extension, "turbopairformer_triangle_dq_dbias_out", _forbidden)
     yield calls
@@ -254,3 +254,236 @@ def test_hopper_strided_inputs_and_broadcast_bias(
     # Both the additive mask and pair bias broadcast across the batch prefix.
     inputs = q, k, v, mask[:1], bias, dout
     _check_numerics(inputs, 1, monkeypatch, hopper_source_routes)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("seq_major", [False, True], ids=["head_major", "seq_major"])
+@pytest.mark.parametrize("dim", [16, 24, 32, 64])
+def test_hopper_multi_wave_query_stripe_and_batch_chunk_bitwise_match(
+    seq_major, dim, hopper_source_routes
+):
+    """Force multi-wave, multi-stripe, multi-chunk SR execution and check bits."""
+    dq_mod = _module("turbopairformer_triangle_dq_dbias")
+    fwd_mod = _module("turbopairformer_triangle_forward")
+    delta_mod = _module("turbopairformer_triangle_delta")
+
+    batch, outer, heads, sequence = 3, 11, 2, 128
+    storage_dim = 16 if dim <= 16 else (32 if dim <= 32 else 64)
+    torch.manual_seed(4200 + dim + (100 if seq_major else 0))
+
+    if seq_major:
+        q_raw = torch.randn(
+            (batch, outer, sequence, heads, storage_dim),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        k_raw = torch.randn_like(q_raw)
+        v_raw = torch.randn_like(q_raw)
+        if dim != storage_dim:
+            q_raw[..., dim:] = 0
+            k_raw[..., dim:] = 0
+            v_raw[..., dim:] = 0
+        q = q_raw.transpose(2, 3)[..., :dim]
+        k = k_raw.transpose(2, 3)[..., :dim]
+        v = v_raw.transpose(2, 3)[..., :dim]
+        if dim != storage_dim:
+            # Padded dims materialize dense [B, O, H, N, D] in the facade; test
+            # exact storage widths in sequence-major view and non-multiple dims
+            # in contiguous head-major order as the public facade produces.
+            q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    else:
+        q = torch.randn(
+            (batch, outer, heads, sequence, dim),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+
+    mask = torch.zeros(
+        (batch, outer, 1, 1, sequence), device="cuda", dtype=torch.float32
+    )
+    bias = torch.randn(
+        (batch, 1, heads, sequence, sequence), device="cuda", dtype=torch.bfloat16
+    )
+    out = torch.empty(
+        (batch, outer, sequence, heads, dim), device="cuda", dtype=torch.bfloat16
+    )
+    lse = torch.empty(
+        (batch, outer, heads, sequence), device="cuda", dtype=torch.float32
+    )
+    residual = torch.empty_like(out)
+    fwd_mod.load_extension().turbopairformer_triangle_forward_shadow_out(
+        q, k, v, mask, bias, out, lse, residual
+    )
+    dout = torch.randn_like(out)
+    delta = torch.empty_like(lse)
+    delta_mod.load_extension().turbopairformer_triangle_delta_shadow_out(
+        dout, out, residual, delta
+    )
+
+    ref = dq_mod.turbopairformer_triangle_sr_backward(
+        q,
+        k,
+        v,
+        dout,
+        lse,
+        delta,
+        mask,
+        bias,
+        workspace_budget_bytes=64 * 1024 * 1024,
+    )
+
+    # Budget fits 1 resident leaf * batch_chunk=2 * heads=2 * query_span=64 * 128 * 2B
+    tight_budget = 1 * 2 * heads * 64 * sequence * 2
+    plan = dq_mod.sr_workspace_plan(
+        sequence,
+        heads,
+        dim,
+        outer=outer,
+        batch=batch,
+        workspace_budget_bytes=tight_budget,
+        query_span=64,
+        batch_chunk=2,
+    )
+    assert plan.leaf_waves == 3
+    assert plan.query_stripes == 2
+    assert plan.batch_chunks == 2
+
+    tiled = dq_mod.turbopairformer_triangle_sr_backward(
+        q,
+        k,
+        v,
+        dout,
+        lse,
+        delta,
+        mask,
+        bias,
+        workspace_budget_bytes=tight_budget,
+        query_span=64,
+        batch_chunk=2,
+    )
+    for expected, actual in zip(ref, tiled, strict=True):
+        assert torch.equal(actual, expected)
+    assert tiled[0].stride() == q.stride()
+
+
+@pytest.mark.slow
+def test_hopper_sr_backward_cuda_graph_capture_matches_eager(hopper_source_routes):
+    """Verify SR backward captures and replays cleanly inside a CUDA Graph."""
+    dq_mod = _module("turbopairformer_triangle_dq_dbias")
+    fwd_mod = _module("turbopairformer_triangle_forward")
+    delta_mod = _module("turbopairformer_triangle_delta")
+
+    batch, outer, heads, sequence, dim = 1, 256, 4, 256, 32
+    torch.manual_seed(4300)
+    q = torch.randn(
+        (batch, outer, sequence, heads, dim), device="cuda", dtype=torch.bfloat16
+    ).transpose(2, 3)
+    k = torch.randn(
+        (batch, outer, sequence, heads, dim), device="cuda", dtype=torch.bfloat16
+    ).transpose(2, 3)
+    v = torch.randn(
+        (batch, outer, sequence, heads, dim), device="cuda", dtype=torch.bfloat16
+    ).transpose(2, 3)
+    mask = torch.zeros(
+        (batch, outer, 1, 1, sequence), device="cuda", dtype=torch.float32
+    )
+    bias = torch.randn(
+        (batch, 1, heads, sequence, sequence), device="cuda", dtype=torch.bfloat16
+    )
+    out = torch.empty(
+        (batch, outer, sequence, heads, dim), device="cuda", dtype=torch.bfloat16
+    )
+    lse = torch.empty(
+        (batch, outer, heads, sequence), device="cuda", dtype=torch.float32
+    )
+    residual = torch.empty_like(out)
+    fwd_mod.load_extension().turbopairformer_triangle_forward_shadow_out(
+        q, k, v, mask, bias, out, lse, residual
+    )
+    dout = torch.randn_like(out)
+    delta = torch.empty_like(lse)
+    delta_mod.load_extension().turbopairformer_triangle_delta_shadow_out(
+        dout, out, residual, delta
+    )
+
+    ref = dq_mod.turbopairformer_triangle_sr_backward(
+        q, k, v, dout, lse, delta, mask, bias
+    )
+
+    plan = dq_mod.sr_workspace_plan(sequence, heads, dim, outer=outer, batch=batch)
+    ws = torch.empty(plan.elements, device="cuda", dtype=torch.bfloat16)
+    part = torch.empty(
+        dq_mod.sr_dq_partial_elements(sequence, heads, dim, outer=outer, plan=plan),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    dkc = torch.empty(
+        q.numel() if plan.query_stripes > 1 else 0,
+        device="cuda",
+        dtype=torch.float32,
+    )
+    dvc = torch.empty_like(dkc)
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(q), torch.empty_like(q)
+    db = torch.empty(
+        (batch, 1, heads, sequence, sequence), device="cuda", dtype=torch.float32
+    )
+    ext = dq_mod.load_extension()
+
+    capture_stream = torch.cuda.Stream()
+    with torch.cuda.stream(capture_stream):
+        ext.turbopairformer_triangle_sr_backward_out(
+            q,
+            k,
+            v,
+            dout,
+            lse.reshape(-1),
+            delta.reshape(-1),
+            mask,
+            bias,
+            dq,
+            dk,
+            dv,
+            db,
+            ws,
+            part,
+            dkc,
+            dvc,
+            plan.query_span,
+            plan.resident_leaves,
+            plan.batch_chunk,
+        )
+    torch.cuda.synchronize()
+    dq.zero_()
+    dk.zero_()
+    dv.zero_()
+    db.zero_()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        ext.turbopairformer_triangle_sr_backward_out(
+            q,
+            k,
+            v,
+            dout,
+            lse.reshape(-1),
+            delta.reshape(-1),
+            mask,
+            bias,
+            dq,
+            dk,
+            dv,
+            db,
+            ws,
+            part,
+            dkc,
+            dvc,
+            plan.query_span,
+            plan.resident_leaves,
+            plan.batch_chunk,
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    for expected, actual in zip(ref, (dq, dk, dv, db), strict=True):
+        assert torch.equal(actual, expected)
